@@ -1,0 +1,1065 @@
+diff --git a/emp-ag/backend/common/test_hooks.h b/emp-ag/backend/common/test_hooks.h
+index 3686b45..99fb5d2 100644
+--- a/emp-ag/backend/common/test_hooks.h
++++ b/emp-ag/backend/common/test_hooks.h
+@@ -42,7 +42,15 @@
+ #define EMP_AG_TEST_HOOK_FLAGS(X)                                                      \
+   X(adapt_check1) X(cnc_flip_all_zr) X(cnc_flip_open) X(cnc_flip_product)              \
+   X(cnc_flip_receiver) X(cnc_flip_residual) X(cnc_flip_zr) X(cnc_king_split)           \
+-  X(cnc_split_zr) X(corrupt_adopted_share) X(flip_agg) X(flip_agg_mid) X(flip_b)       \
++  X(cnc_split_zr) X(cnc_star_flip_all_zr0) X(cnc_star_flip_all_zr1)                    \
++  X(cnc_star_flip_all_zr_both) X(cnc_star_flip_bucket0) X(cnc_star_flip_bucket1)       \
++  X(cnc_star_flip_bucket_both) X(cnc_star_flip_prod0) X(cnc_star_flip_prod0_one)       \
++  X(cnc_star_flip_prod1) X(cnc_star_flip_prod1_one) X(cnc_star_flip_prod_both)         \
++  X(cnc_star_flip_prod_both_one) X(cnc_star_flip_recv0) X(cnc_star_flip_recv1)         \
++  X(cnc_star_flip_recv_both) X(cnc_star_flip_sac_both) X(cnc_star_flip_sac_group0)     \
++  X(cnc_star_flip_sac_rho) X(cnc_star_flip_sac_s0) X(cnc_star_flip_sac_s1)             \
++  X(cnc_star_flip_zr0) X(cnc_star_flip_zr1) X(cnc_star_flip_zr_both)                   \
++  X(corrupt_adopted_share) X(flip_agg) X(flip_agg_mid) X(flip_b)                       \
+   X(flip_bucket_seed) X(flip_bw) X(flip_d) X(flip_delivered_lambda) X(flip_direct)     \
+   X(flip_g) X(flip_input_lambda) X(flip_laand) X(flip_laand_high) X(flip_lambda)       \
+   X(flip_output_share) X(flip_p1_row) X(flip_repeat) X(flip_tag) X(flip_xy)            \
+diff --git a/emp-ag/backend/triple/cut_and_choose_star_triples.h b/emp-ag/backend/triple/cut_and_choose_star_triples.h
+new file mode 100644
+index 0000000..d8cdfee
+--- /dev/null
++++ b/emp-ag/backend/triple/cut_and_choose_star_triples.h
+@@ -0,0 +1,1038 @@
++#ifndef EMP_AG_BACKEND_TRIPLE_CUT_AND_CHOOSE_STAR_TRIPLES_H__
++#define EMP_AG_BACKEND_TRIPLE_CUT_AND_CHOOSE_STAR_TRIPLES_H__
++//
++// Authenticated random star triples by cut-and-choose on BDOZ aShares.
++// A star is a 5-tuple (a, b_0, b_1, c_0, c_1) satisfying c_0 = a * b_0 and c_1 = a * b_1,
++// where the single shared wire a is the receiver bit in both half-gate leaky ANDs under
++// two distinct single-use MITCCRH tweak streams per ordered pair (s, r).
++//
++// Because both coordinates hash the same authenticating correlation M_a = K_a ^ a * Delta_s
++// under distinct tweaks, a corrupt sender adds only (e_0 * a_r, e_1 * a_r) in F_2^2 and
++// a corrupt receiver adds only an error independent of (b_0, b_1); any tampered star leaks
++// at most the single shared bit a and survives with probability at most 1/2.
++//
++// Cut, pairwise sacrifice (checking both residuals L_0, L_1 with error symbol in F_2^2 over
++// prime group size t), and rotation bucketing (opening d_0, d_1 and XORing a_m) share the
++// exact correctness and leakage bounds of triple/cut_and_choose_bound.h.
++//
++#include "emp-ag/backend/triple/cut_and_choose_bound.h"
++#include "emp-ag/backend/triple/merge.h"
++#include "emp-ag/backend/common/feq.h"
++#include "emp-ag/backend/common/fs_hash.h"
++#include "emp-ag/backend/ashare/open_check.h"
++#include "emp-ag/backend/common/protocols.h"
++#include "emp-ag/backend/common/netmp.h"
++#include "emp-ag/backend/ashare/ashare_gen.h"
++#include "emp-ag/backend/common/runtime.h"
++#include "emp-tool/runtime/crypto/mitccrh.h"
++#include <algorithm>
++#include <climits>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <type_traits>
++#include <utility>
++#include <vector>
++#include "emp-ag/backend/common/test_hooks.h"
++
++EMP_AG_NAMESPACE_BEGIN
++
++template <int nP, class OpenCheck = DefaultOpenCheck<nP>>
++class CutAndChooseStarTriples {
++public:
++  static constexpr bool kKings = nP > 2 && !OpenCheck::kPerPeerOperands;
++
++  CutAndChooseStarTriples(NetIOMP<nP> *io, ThreadPool *pool, int party, AShareSource<nP> &abit,
++                          block session_id, int ssp, int64_t batch,
++                          NetIOMPGroup<nP> *grp = nullptr, int64_t batches = 0)
++      : io_(io), pool_(pool), party_(party), abit_(abit), Delta_(abit.delta()),
++        sid_(RO("emp-ag:cut-and-choose-star", session_id).squeeze_block()),
++        ssp_(checked_statistical_security(ssp)), batch_(batch), declared_(batches), grp_(grp),
++        check_(make_check_(io, pool, party, abit.delta(), sid_, &prg_, grp)) {
++    expecting(batch >= 1, "cut-and-choose-star: batch must be positive");
++    expecting(batches >= 0, "cut-and-choose-star: a negative declared batch count");
++  }
++
++  CutAndChooseStarTriples(const CutAndChooseStarTriples &) = delete;
++  CutAndChooseStarTriples &operator=(const CutAndChooseStarTriples &) = delete;
++
++  // Write n stars into mac[peer] and key[peer], resized to 5n:
++  // a at [0, n), b_0 at [n, 2n), b_1 at [2n, 3n), c_0 at [3n, 4n), c_1 at [4n, 5n).
++  void take(int64_t n, BlockVec mac[nP + 1], BlockVec key[nP + 1]) {
++    expecting(n >= 0, "cut-and-choose-star: negative count");
++    for (int p = 1; p <= nP; ++p) if (p != party_) {
++      mac[p].resize((size_t)(5 * n));
++      key[p].resize((size_t)(5 * n));
++    }
++    int64_t filled = 0;
++    while (filled < n) {
++      if (bank_pos_ == bank_ell_) generate_(batch_);
++      const int64_t k = std::min(n - filled, bank_ell_ - bank_pos_);
++      for (int p = 1; p <= nP; ++p) if (p != party_)
++        for (int r = 0; r < 5; ++r) {
++          memcpy(mac[p].data() + r * n + filled, bank_mac_[p].data() + r * bank_ell_ + bank_pos_,
++                 (size_t)k * sizeof(block));
++          memcpy(key[p].data() + r * n + filled, bank_key_[p].data() + r * bank_ell_ + bank_pos_,
++                 (size_t)k * sizeof(block));
++        }
++      filled += k;
++      bank_pos_ += k;
++    }
++  }
++
++  static std::vector<int64_t> draws(int64_t n, int ssp, int64_t batch, int64_t batches = 0) {
++    expecting(n >= 0 && batch >= 1, "cut-and-choose-star: negative count or non-positive batch");
++    expecting(batches >= 0, "cut-and-choose-star: a negative declared batch count");
++    const int s = checked_statistical_security(ssp);
++    std::vector<int64_t> out;
++    for (int64_t i = 1, banked = 0; banked < n; ++i, banked += batch) {
++      expecting(batches == 0 || i <= batches, "cut-and-choose-star: more batches than declared");
++      out.push_back(5 * cut_and_choose_params(batch, target_(s, i, batches)).pop);
++    }
++    return out;
++  }
++
++  const CutAndChooseParams &last_params() const { return params_; }
++  int64_t batches() const { return batches_; }
++  int64_t candidates() const { return candidates_; }
++  int64_t outputs() const { return outputs_; }
++
++private:
++  // Multiple of 8 so chunk bit-packing is byte-aligned with no cross-chunk overlap.
++  static constexpr int64_t kStreamChunk = int64_t(1) << 14;
++
++  NetIOMP<nP> *io_;
++  ThreadPool *pool_;
++  int party_;
++  AShareSource<nP> &abit_;
++  block Delta_;
++  PRG prg_;
++  block sid_;
++  int ssp_;
++  int64_t batch_;
++  int64_t declared_;
++  NetIOMPGroup<nP> *grp_;
++  OpenCheck check_;
++  CutAndChooseParams params_;
++  int64_t batches_ = 0, candidates_ = 0, outputs_ = 0;
++  // Banked outputs: 5 rows (a, b_0, b_1, c_0, c_1) at stride bank_ell_.
++  BlockVec bank_mac_[nP + 1], bank_key_[nP + 1];
++  int64_t bank_ell_ = 0, bank_pos_ = 0;
++
++  static double target_(int ssp, int64_t batch, int64_t batches) {
++    return batches > 0 ? cut_and_choose_declared_target(ssp, batches)
++                       : cut_and_choose_batch_target(ssp, batch);
++  }
++
++  static OpenCheck make_check_(NetIOMP<nP> *io, ThreadPool *pool, int party, block Delta,
++                               block sid, PRG *prg, NetIOMPGroup<nP> *grp) {
++    if constexpr (std::is_same_v<OpenCheck, SymmetricOpenCheck<nP>>)
++      return OpenCheck(io, pool, party, Delta, sid, prg, grp, "emp-ag:cut-and-choose-star",
++                       "cut-and-choose-star: opened values do not match their MACs",
++                       "cut-and-choose-star: commit-open mismatch",
++                       "cut-and-choose-star: parties saw different values opened without an echo");
++    else
++      return OpenCheck(io, pool, party, Delta, sid, prg, grp, "emp-ag:open-check",
++                       "cut-and-choose-star: MAC tag mismatch");
++  }
++
++  static inline std::unique_ptr<uint8_t[]> alloc_bytes_(size_t n) {
++    return std::unique_ptr<uint8_t[]>(new uint8_t[n]);
++  }
++
++  static inline uint16_t spread8_(uint8_t x) {
++    static constexpr uint8_t kLut[16] = {0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15,
++                                         0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54, 0x55};
++    return (uint16_t)kLut[x & 0x0Fu] | ((uint16_t)kLut[x >> 4] << 8);
++  }
++
++  static inline uint8_t get_bit_(const uint8_t *packed, int64_t idx) {
++    return (uint8_t)((packed[(size_t)idx >> 3] >> (idx & 7)) & 1u);
++  }
++
++  static std::vector<int64_t> uniform_subset_(PRG &prg, int64_t n, int64_t k) {
++    std::vector<int64_t> out;
++    out.reserve((size_t)k);
++    for (int64_t j = n - k; j < n; ++j) {
++      const int64_t x = uniform_index(prg, j + 1);
++      out.push_back(std::find(out.begin(), out.end(), x) == out.end() ? x : j);
++    }
++    std::sort(out.begin(), out.end());
++    return out;
++  }
++
++  template <class Send, class Recv>
++  void exchange_(Send &&send, Recv &&recv) {
++    vector<future<void>> res;
++    for (int peer = 1; peer <= nP; ++peer) if (peer != party_) {
++      res.push_back(pool_->enqueue([&send, this, peer]() {
++        send(peer);
++        io_->flush(peer);
++      }));
++      res.push_back(pool_->enqueue([&recv, peer]() { recv(peer); }));
++    }
++    joinNclean(res);
++  }
++
++  static int64_t king_first_(int64_t n, int p) { return n * (p - 1) / nP; }
++
++  // Open n_bits packed little-endian bits (length (n_bits + 7) / 8 bytes).
++  // For nP == 2 (or non-king mode), sends/receives raw packed bytes directly to avoid
++  // single-threaded bool packing and byte-per-bit buffers.
++  void open_packed_(const uint8_t *mine_pk, int64_t n_bits, uint8_t *out_pk,
++                    std::unique_ptr<uint8_t[]> *by_peer_pk,
++                    [[maybe_unused]] bool split = false) {
++    if (n_bits == 0) return;
++    const size_t n_bytes = (size_t)((n_bits + 7) / 8);
++    const unsigned tail = (unsigned)(n_bits & 7);
++    if constexpr (kKings) {
++      // Unpack for arbitrary king slice boundaries at nP > 2.
++      std::vector<uint8_t> mine((size_t)n_bits), out((size_t)n_bits);
++      parallel_for(pool_, (int)n_bits, [&](int lo, int hi) {
++        for (int v = lo; v < hi; ++v) mine[(size_t)v] = get_bit_(mine_pk, v);
++      });
++      const int64_t lo = king_first_(n_bits, party_), hi = king_first_(n_bits, party_ + 1);
++      std::vector<uint8_t> in[nP + 1];
++      for (int p = 1; p <= nP; ++p) if (p != party_) in[p].resize((size_t)(hi - lo));
++      exchange_(
++          [&](int peer) {
++            const int64_t a = king_first_(n_bits, peer), b = king_first_(n_bits, peer + 1);
++            io_->send_bool(peer, (const bool *)(mine.data() + a), b - a);
++          },
++          [&](int peer) { io_->recv_bool(peer, (bool *)in[peer].data(), hi - lo); });
++      for (int64_t v = lo; v < hi; ++v) {
++        uint8_t x = mine[(size_t)v];
++        for (int p = 1; p <= nP; ++p) if (p != party_) x ^= in[p][(size_t)(v - lo)];
++        out[(size_t)v] = x;
++      }
++      std::vector<uint8_t> flipped;
++      if constexpr (kTestHooks) {
++        if (split && party_ == 2 && hi > lo) {
++          flipped.assign(out.data() + lo, out.data() + hi);
++          flipped[0] ^= 1;
++        }
++      }
++      exchange_(
++          [&](int peer) {
++            const uint8_t *src = (peer == 3 && !flipped.empty()) ? flipped.data() : out.data() + lo;
++            io_->send_bool(peer, (const bool *)src, hi - lo);
++          },
++          [&](int peer) {
++            const int64_t a = king_first_(n_bits, peer), b = king_first_(n_bits, peer + 1);
++            io_->recv_bool(peer, (bool *)(out.data() + a), b - a);
++          });
++      parallel_for(pool_, (int)n_bytes, [&](int blo, int bhi) {
++        for (int b = blo; b < bhi; ++b) {
++          uint8_t byte = 0;
++          const int64_t base = (int64_t)b * 8;
++          const int rem = (int)std::min<int64_t>(8, n_bits - base);
++          for (int k = 0; k < rem; ++k) byte |= (uint8_t)(out[(size_t)(base + k)] << k);
++          out_pk[b] = byte;
++        }
++      });
++    } else {
++      std::unique_ptr<uint8_t[]> local[nP + 1];
++      std::unique_ptr<uint8_t[]> *got = by_peer_pk != nullptr ? by_peer_pk : local;
++      for (int p = 1; p <= nP; ++p) if (p != party_)
++        got[p] = alloc_bytes_(n_bytes);
++      std::unique_ptr<uint8_t[]> flipped;
++      if constexpr (kTestHooks) {
++        if (split && party_ == 2 && nP >= 3) {
++          flipped = alloc_bytes_(n_bytes);
++          memcpy(flipped.get(), mine_pk, n_bytes);
++          flipped[0] ^= 1;
++        }
++      }
++      exchange_(
++          [&](int peer) {
++            const uint8_t *src = (peer == 3 && flipped) ? flipped.get() : mine_pk;
++            io_->send_data(peer, src, n_bytes);
++          },
++          [&](int peer) { io_->recv_data(peer, got[peer].get(), n_bytes); });
++      if (tail != 0) {
++        for (int p = 1; p <= nP; ++p) if (p != party_)
++          expecting((got[p][n_bytes - 1] >> tail) == 0,
++                    "cut-and-choose-star: nonzero padding bits");
++      }
++      if constexpr (nP == 2) {
++        const uint8_t *gp = got[3 - party_].get();
++        parallel_for(pool_, (int)n_bytes, [&](int blo, int bhi) {
++          for (int b = blo; b < bhi; ++b) out_pk[b] = mine_pk[b] ^ gp[b];
++        });
++      } else {
++        parallel_for(pool_, (int)n_bytes, [&](int blo, int bhi) {
++          for (int b = blo; b < bhi; ++b) {
++            uint8_t x = mine_pk[b];
++            for (int p = 1; p <= nP; ++p) if (p != party_) x ^= got[p][b];
++            out_pk[b] = x;
++          }
++        });
++      }
++    }
++  }
++
++  void agree_directly_(const char *view) {
++    char got[nP + 1][FsHash::DIGEST_SIZE];
++    exchange_([&](int peer) { io_->send_data(peer, view, FsHash::DIGEST_SIZE); },
++              [&](int peer) { io_->recv_data(peer, got[peer], FsHash::DIGEST_SIZE); });
++    for (int p = 1; p <= nP; ++p) if (p != party_)
++      expecting(memcmp(got[p], view, FsHash::DIGEST_SIZE) == 0,
++                "cut-and-choose-star: parties saw different values opened without an echo");
++  }
++
++  // Packed 2-bit-interleaved shares of (z_0 ^ r_0, z_1 ^ r_1) across pop candidates:
++  // candidate q holds coord 0 at bit 2*q and coord 1 at bit 2*q + 1.
++  // Each ordered pair (s, r) uses two distinct MITCCRH tweak streams (coord 0 then coord 1)
++  // within each L2-resident chunk so K[lo..hi] and M[lo..hi] stay hot across both passes.
++  std::unique_ptr<uint8_t[]> masked_products_(BlockVec mac[nP + 1], BlockVec key[nP + 1],
++                                              const uint8_t *bit, int64_t pop) {
++    block seed[nP + 1];
++    for (int p = 1; p <= nP; ++p) if (p != party_)
++      seed[p] = fs_coin_pair_group<nP>(io_, grp_, p, "emp-ag:cut-and-choose-star:product", sid_);
++    const size_t u_bytes = (size_t)((2 * pop + 7) / 8);
++    std::unique_ptr<uint8_t[]> u_out[nP + 1], u_in[nP + 1], part[nP + 1];
++    for (int p = 1; p <= nP; ++p) if (p != party_) {
++      u_out[p] = alloc_bytes_(u_bytes);
++      u_in[p] = alloc_bytes_(u_bytes);
++      part[p] = alloc_bytes_(u_bytes);
++    }
++    const int64_t chunks = (pop + kStreamChunk - 1) / kStreamChunk;
++    const uint8_t *b0_all = bit + pop;
++    const uint8_t *b1_all = bit + 2 * pop;
++    vector<future<void>> res;
++    for (int peer = 1; peer <= nP; ++peer) if (peer != party_)
++      for (int64_t c = 0; c < chunks; ++c)
++        res.push_back(pool_->enqueue([&, peer, c]() {
++          const uint64_t to_peer = party_ < peer ? 0 : 1, from_peer = peer < party_ ? 0 : 1;
++          const block *K = key[peer].data(), *M = mac[peer].data();
++          const int64_t lo = c * kStreamChunk, hi = std::min(lo + kStreamChunk, pop);
++          uint8_t u0_buf[kStreamChunk / 8], p0_buf[kStreamChunk / 8];
++          block kx[8], hk[8], hkd[8], pm[8];
++
++          // Pass 0: coordinate 0 under tweak stream (c, coord=0, dir).
++          MITCCRH<> hs, hr;
++          hs.setS(seed[peer] ^ makeBlock(0, ((uint64_t)c << 2) | (0ULL << 1) | to_peer));
++          hs.set_delta(Delta_);
++          hr.setS(seed[peer] ^ makeBlock(0, ((uint64_t)c << 2) | (0ULL << 1) | from_peer));
++          for (int64_t g = lo; g < hi; g += 8) {
++            const int n = (int)std::min<int64_t>(8, hi - g);
++            for (int j = 0; j < 8; ++j) {
++              kx[j] = j < n ? K[g + j] : zero_block;
++              pm[j] = j < n ? M[g + j] : zero_block;
++            }
++            hs.hash_pair<8>(hk, hkd, kx);
++            hr.hash_cir<8, 1>(pm);
++            uint8_t ub = 0, pb = 0;
++            for (int j = 0; j < n; ++j) {
++              const uint8_t v0 = (uint8_t)getLSB(hk[j]);
++              const uint8_t u = (uint8_t)(v0 ^ (uint8_t)getLSB(hkd[j]) ^ b0_all[g + j]);
++              const uint8_t pt = (uint8_t)(v0 ^ (uint8_t)getLSB(pm[j]));
++              ub |= (uint8_t)(u << j);
++              pb |= (uint8_t)(pt << j);
++            }
++            const size_t idx = (size_t)((g - lo) >> 3);
++            u0_buf[idx] = ub;
++            p0_buf[idx] = pb;
++          }
++
++          // Pass 1: coordinate 1 under distinct tweak stream (c, coord=1, dir),
++          // reusing K[lo..hi] and M[lo..hi] while hot in L2, and interleaving into 2-bit pairs.
++          hs.setS(seed[peer] ^ makeBlock(0, ((uint64_t)c << 2) | (1ULL << 1) | to_peer));
++          hr.setS(seed[peer] ^ makeBlock(0, ((uint64_t)c << 2) | (1ULL << 1) | from_peer));
++          uint8_t *uo = u_out[peer].get();
++          uint8_t *pt_out = part[peer].get();
++          [[maybe_unused]] bool f0 = false, f1 = false, f0_one = false, f1_one = false;
++          if constexpr (kTestHooks) {
++            if (party_ == 2 && peer == 1) {
++              const auto &h = hooks();
++              f0 = h.cnc_flip_product || h.cnc_star_flip_prod0 || h.cnc_star_flip_prod_both;
++              f1 = h.cnc_star_flip_prod1 || h.cnc_star_flip_prod_both;
++              f0_one = (lo == 0) && (h.cnc_star_flip_prod0_one || h.cnc_star_flip_prod_both_one);
++              f1_one = (lo == 0) && (h.cnc_star_flip_prod1_one || h.cnc_star_flip_prod_both_one);
++            }
++          }
++          for (int64_t g = lo; g < hi; g += 8) {
++            const int n = (int)std::min<int64_t>(8, hi - g);
++            for (int j = 0; j < 8; ++j) {
++              kx[j] = j < n ? K[g + j] : zero_block;
++              pm[j] = j < n ? M[g + j] : zero_block;
++            }
++            hs.hash_pair<8>(hk, hkd, kx);
++            hr.hash_cir<8, 1>(pm);
++            uint8_t u1 = 0, p1 = 0;
++            for (int j = 0; j < n; ++j) {
++              const uint8_t v0 = (uint8_t)getLSB(hk[j]);
++              const uint8_t u = (uint8_t)(v0 ^ (uint8_t)getLSB(hkd[j]) ^ b1_all[g + j]);
++              const uint8_t pt = (uint8_t)(v0 ^ (uint8_t)getLSB(pm[j]));
++              u1 |= (uint8_t)(u << j);
++              p1 |= (uint8_t)(pt << j);
++            }
++            const size_t idx = (size_t)((g - lo) >> 3);
++            uint8_t u0 = u0_buf[idx];
++            const uint8_t p0 = p0_buf[idx];
++            if constexpr (kTestHooks) {
++              const uint8_t mask = (n == 8) ? 0xFFu : (uint8_t)((1u << n) - 1u);
++              if (f0) u0 ^= mask;
++              if (f1) u1 ^= mask;
++              if (g == 0) {
++                const uint8_t before0 = (uint8_t)(u0 & 1u), before1 = (uint8_t)(u1 & 1u);
++                if (f0_one) u0 ^= 1u;
++                if (f1_one) u1 ^= 1u;
++                if (f0_one || f1_one) {
++                  const unsigned flipped =
++                      (unsigned)((before0 ^ (u0 & 1u)) | ((before1 ^ (u1 & 1u)) << 1));
++                  std::fprintf(stderr, "STAR_TEST_HOOK bank=%lld candidate=0 flipped=%u\n",
++                               (long long)batches_, flipped);
++                  std::fflush(stderr);
++                }
++              }
++            }
++            const uint16_t u16 = (uint16_t)(spread8_(u0) | (spread8_(u1) << 1));
++            const uint16_t p16 = (uint16_t)(spread8_(p0) | (spread8_(p1) << 1));
++            const size_t boff = (size_t)((g >> 3) * 2);
++            uo[boff] = (uint8_t)(u16 & 0xFFu);
++            pt_out[boff] = (uint8_t)(p16 & 0xFFu);
++            if (n > 4) {
++              uo[boff + 1] = (uint8_t)(u16 >> 8);
++              pt_out[boff + 1] = (uint8_t)(p16 >> 8);
++            }
++          }
++        }));
++    joinNclean(res);
++    exchange_([&](int peer) { io_->send_data(peer, u_out[peer].get(), u_bytes); },
++              [&](int peer) { io_->recv_data(peer, u_in[peer].get(), u_bytes); });
++    const unsigned u_tail = (unsigned)((2 * pop) & 7);
++    if (u_tail != 0) {
++      for (int p = 1; p <= nP; ++p) if (p != party_)
++        expecting((u_in[p][u_bytes - 1] >> u_tail) == 0,
++                  "cut-and-choose-star: nonzero product correction padding");
++    }
++    for (int p = 1; p <= nP; ++p) u_out[p].reset();
++
++    auto zr = alloc_bytes_(u_bytes);
++    [[maybe_unused]] bool flip_r0 = false, flip_r1 = false;
++    if constexpr (kTestHooks) {
++      const auto &h = hooks();
++      flip_r0 = party_ == 2 && (h.cnc_flip_receiver || h.cnc_star_flip_recv0 || h.cnc_star_flip_recv_both);
++      flip_r1 = party_ == 2 && (h.cnc_star_flip_recv1 || h.cnc_star_flip_recv_both);
++    }
++    const int64_t n_blocks = (pop + 7) / 8;
++    const uint8_t *r0_all = bit + 3 * pop;
++    const uint8_t *r1_all = bit + 4 * pop;
++    parallel_for(pool_, (int)n_blocks, [&](int blo, int bhi) {
++      for (int blk = blo; blk < bhi; ++blk) {
++        const int64_t g = (int64_t)blk * 8;
++        const int n = (int)std::min<int64_t>(8, pop - g);
++        uint8_t a8 = 0, b0_8 = 0, b1_8 = 0, r0_8 = 0, r1_8 = 0;
++        for (int j = 0; j < n; ++j) {
++          a8 |= (uint8_t)(bit[g + j] << j);
++          b0_8 |= (uint8_t)(b0_all[g + j] << j);
++          b1_8 |= (uint8_t)(b1_all[g + j] << j);
++          r0_8 |= (uint8_t)(r0_all[g + j] << j);
++          r1_8 |= (uint8_t)(r1_all[g + j] << j);
++        }
++        const uint16_t a_dup = (uint16_t)(spread8_(a8) * 3u);
++        const uint16_t b_int = (uint16_t)(spread8_(b0_8) | (spread8_(b1_8) << 1));
++        const uint16_t r_int = (uint16_t)(spread8_(r0_8) | (spread8_(r1_8) << 1));
++        const size_t boff = (size_t)blk * 2;
++        uint16_t z16 = (uint16_t)(a_dup & b_int);
++        for (int p = 1; p <= nP; ++p) if (p != party_) {
++          uint16_t p16 = part[p][boff];
++          uint16_t u16 = u_in[p][boff];
++          if (n > 4) {
++            p16 |= (uint16_t)part[p][boff + 1] << 8;
++            u16 |= (uint16_t)u_in[p][boff + 1] << 8;
++          }
++          z16 ^= (uint16_t)(p16 ^ (a_dup & u16));
++          if constexpr (kTestHooks) {
++            if (p == 1) {
++              if (flip_r0) z16 ^= (uint16_t)(u16 & 0x5555u);
++              if (flip_r1) z16 ^= (uint16_t)(u16 & 0xAAAAu);
++            }
++          }
++        }
++        const uint16_t valid = (n == 8) ? 0xFFFFu : (uint16_t)((1u << (2 * n)) - 1u);
++        const uint16_t zr16 = (uint16_t)((z16 ^ r_int) & valid);
++        zr[boff] = (uint8_t)(zr16 & 0xFFu);
++        if (n > 4) zr[boff + 1] = (uint8_t)(zr16 >> 8);
++      }
++    });
++    return zr;
++  }
++
++  void generate_(int64_t ell) {
++    ++batches_;
++    expecting(declared_ == 0 || batches_ <= declared_,
++              "cut-and-choose-star: more batches than declared");
++    const CutAndChooseParams P = cut_and_choose_params(ell, target_(ssp_, batches_, declared_));
++    expecting(P.pop > 0, "cut-and-choose-star: no parameters meet the batch's statistical target");
++    expecting(5 * P.pop <= (int64_t)INT_MAX, "cut-and-choose-star: batch too large for one draw");
++    params_ = P;
++    candidates_ += P.pop;
++    outputs_ += ell;
++    const int64_t pop = P.pop, t = P.t, body = P.t * P.T;
++    const int T = P.T, B = P.B;
++    const int any_peer = (party_ == 1) ? 2 : 1;
++
++    // 1. Draw 5 * pop candidate aShares: a, b_0, b_1, r_0, r_1. Complete the COT check
++    //    before any hash or opening leaves.
++    BlockVec mac[nP + 1], key[nP + 1];
++    abit_.compute_deferred(mac, key, (int)(5 * pop));
++    abit_.maybe_flush_cot_check();
++    auto bit = alloc_bytes_((size_t)(5 * pop));
++    parallel_for(pool_, (int)(5 * pop), [&](int lo, int hi) {
++      const block *mp = mac[any_peer].data();
++      uint8_t *bp = bit.get();
++      for (int e = lo; e < hi; ++e) bp[e] = (uint8_t)getLSB(mp[e]);
++    });
++
++#ifdef EMP_AG_TEST_HOOKS
++    // The test supervisor fixes the honest receiver's candidate-0 bits. Public
++    // additions preserve their authentication. An inherited test pipe carries
++    // fixture control outside the protocol transcript and traffic accounting.
++    if (const char *fixture = std::getenv("EMP_AG_TEST_STAR_INPUTS")) {
++      expecting(nP == 2 && batches_ == 1 && std::strlen(fixture) == 3,
++                "invalid star test input fixture");
++      expecting(hooks().cnc_star_flip_prod0_one || hooks().cnc_star_flip_prod1_one ||
++                    hooks().cnc_star_flip_prod_both_one,
++                "star fixture requires a single-candidate hook");
++      uint8_t flip[3] = {};
++      for (int r = 0; r < 3; ++r) {
++        expecting(fixture[r] == '0' || fixture[r] == '1', "invalid star fixture bit");
++        if (party_ == 1) flip[r] = bit[(size_t)r * (size_t)pop] ^ (fixture[r] - '0');
++      }
++      const char *fd_text = std::getenv("EMP_AG_TEST_STAR_FIXTURE_FD");
++      expecting(fd_text && *fd_text, "missing star fixture pipe");
++      char *end = nullptr;
++      const long fd = std::strtol(fd_text, &end, 10);
++      expecting(fd >= 0 && fd <= INT_MAX && *end == '\0', "invalid star fixture pipe");
++      FILE *channel = ::fdopen((int)fd, party_ == 1 ? "wb" : "rb");
++      expecting(channel != nullptr, "cannot open star fixture pipe");
++      if (party_ == 1)
++        expecting(std::fwrite(flip, 1, sizeof(flip), channel) == sizeof(flip),
++                  "star fixture write failed");
++      else
++        expecting(std::fread(flip, 1, sizeof(flip), channel) == sizeof(flip),
++                  "star fixture read failed");
++      expecting(std::fclose(channel) == 0, "cannot close star fixture pipe");
++      for (int r = 0; r < 3; ++r) if (flip[r]) {
++        const size_t e = (size_t)r * (size_t)pop;
++        if (party_ == 1) bit[e] ^= 1;
++        add_public_one<nP>(party_, Delta_, [&](int p) -> block & { return mac[p][e]; },
++                           [&](int p) -> block & { return key[p][e]; });
++      }
++      if (party_ == 1) {
++        std::fprintf(stderr, "STAR_TEST_INPUT bank=%lld candidate=0 a=%u b0=%u b1=%u\n",
++                     (long long)batches_, (unsigned)bit[0], (unsigned)bit[(size_t)pop],
++                     (unsigned)bit[(size_t)(2 * pop)]);
++        std::fflush(stderr);
++      }
++    }
++#endif
++
++    // 2-3. Star products, then c_j = r_j ^ (z_j ^ r_j) for j in {0, 1}.
++    const size_t u_bytes = (size_t)((2 * pop + 7) / 8);
++    auto zr = masked_products_(mac, key, bit.get(), pop);
++    [[maybe_unused]] bool split_zr = false;
++    if constexpr (kTestHooks) {
++      if (party_ == 2) {
++        const auto &h = hooks();
++        if (h.cnc_flip_zr || h.cnc_star_flip_zr0 || h.cnc_star_flip_zr_both) zr[0] ^= 0x01u;
++        if (h.cnc_star_flip_zr1 || h.cnc_star_flip_zr_both) zr[0] ^= 0x02u;
++        if (h.cnc_flip_all_zr || h.cnc_star_flip_all_zr0 || h.cnc_star_flip_all_zr_both) {
++          for (int64_t q = 0; q < pop; ++q) zr[(size_t)(2 * q) >> 3] ^= (uint8_t)(1u << ((2 * q) & 7));
++        }
++        if (h.cnc_star_flip_all_zr1 || h.cnc_star_flip_all_zr_both) {
++          for (int64_t q = 0; q < pop; ++q)
++            zr[(size_t)(2 * q + 1) >> 3] ^= (uint8_t)(1u << ((2 * q + 1) & 7));
++        }
++        if (h.cnc_star_flip_sac_group0) {
++          for (int64_t q = 0; q < t && q < pop; ++q)
++            zr[(size_t)(2 * q) >> 3] ^= (uint8_t)(1u << ((2 * q) & 7));
++        }
++      }
++      split_zr = hooks().cnc_split_zr;
++    }
++    auto zr_open = alloc_bytes_(u_bytes);
++    open_packed_(zr.get(), 2 * pop, zr_open.get(), nullptr, split_zr);
++    zr.reset();
++    char zr_view[FsHash::DIGEST_SIZE];
++    FsHash::hash_once(zr_view, zr_open.get(), u_bytes);
++    parallel_for(pool_, (int)pop, [&](int lo, int hi) {
++      uint8_t *bp = bit.get();
++      const uint8_t *zo = zr_open.get();
++      for (int q = lo; q < hi; ++q) {
++        const uint8_t pair = (uint8_t)((zo[(size_t)(q >> 2)] >> ((q & 3) * 2)) & 3u);
++        if (!pair) continue;
++        if (pair & 1u) {
++          const size_t e = (size_t)(3 * pop) + (size_t)q;
++          if (party_ == 1) bp[e] ^= 1u;
++          add_public_one<nP>(party_, Delta_, [&](int p) -> block & { return mac[p][e]; },
++                             [&](int p) -> block & { return key[p][e]; });
++        }
++        if (pair & 2u) {
++          const size_t e = (size_t)(4 * pop) + (size_t)q;
++          if (party_ == 1) bp[e] ^= 1u;
++          add_public_one<nP>(party_, Delta_, [&](int p) -> block & { return mac[p][e]; },
++                             [&](int p) -> block & { return key[p][e]; });
++        }
++      }
++    });
++    zr_open.reset();
++
++    // 4. One coin fixes check2, cut, sacrifice shifts, and combine rotations.
++    const block coin = sampleRandom<nP>(
++        io_, &prg_, pool_, party_,
++        RO("emp-ag:cut-and-choose-star:coin", sid_).absorb((uint64_t)batches_).squeeze_block());
++    abit_.fold_check2(coin);
++    PRG cp(&coin);
++    const std::vector<int64_t> subset = uniform_subset_(cp, pop, P.cut);
++    std::vector<int64_t> s((size_t)T, 0);
++    for (int k = 1; k < T; ++k) s[(size_t)k] = uniform_index(cp, t);
++    const Buckets bk = draw_buckets(cp, B, ell);
++    for (const auto &[q, w] : cut_and_choose_tail_swaps(pop, body, subset))
++      for (int r = 0; r < 5; ++r) {
++        const size_t e = (size_t)r * (size_t)pop + (size_t)q;
++        const size_t f = (size_t)r * (size_t)pop + (size_t)w;
++        std::swap(bit[e], bit[f]);
++        for (int p = 1; p <= nP; ++p) if (p != party_) {
++          std::swap(mac[p][e], mac[p][f]);
++          std::swap(key[p][e], key[p][f]);
++        }
++      }
++
++    // Opened values in cache-friendly row-major, group-major order:
++    //   [0, n_cut):              5 * cut (cut star i, rows 0..4)
++    //   [n_cut, n_cut + n_sac):  3 * (T-1) * t, slices (row in 0..2, k in 1..T-1, h in 0..t-1)
++    //   [n_cut + n_sac, n_open): 2 * (B-1) * ell, slices (m in 1..B-1, coord in 0..1, j in 0..ell-1)
++    const int64_t n_cut = 5 * P.cut;
++    const int64_t n_sac = 3 * t * (T - 1);
++    const int64_t n_cmb = 2 * ell * (B - 1);
++    const int64_t n_open = n_cut + n_sac + n_cmb;
++    const int64_t n_res = 2 * t * (T - 1);
++    expecting(n_open <= (int64_t)INT_MAX && n_res <= (int64_t)INT_MAX,
++              "cut-and-choose-star: opening count exceeds INT_MAX");
++
++    struct OpenSlice {
++      int64_t start, len;
++      int64_t base0;   // row * pop + offset0
++      int64_t base1;   // row * pop + group_start (or -1 for cut)
++      int64_t rot;     // initial rotation in [0, wrap)
++      int64_t wrap;    // t (sac) or ell (cmb)
++    };
++    std::vector<OpenSlice> slices;
++    slices.reserve((size_t)(1 + 3 * (T - 1) + 2 * (B - 1)));
++    slices.push_back({0, n_cut, 0, -1, 0, 0});
++    {
++      int64_t pos = n_cut;
++      for (int row = 0; row < 3; ++row)
++        for (int k = 1; k < T; ++k) {
++          slices.push_back({pos, t, (int64_t)row * pop, (int64_t)row * pop + k * t, s[(size_t)k], t});
++          pos += t;
++        }
++      for (int m = 1; m < B; ++m)
++        for (int coord = 0; coord < 2; ++coord) {
++          const int64_t roff = (int64_t)(1 + coord) * pop;
++          slices.push_back({pos, ell, roff, roff + m * ell, bk.rot[(size_t)m], ell});
++          pos += ell;
++        }
++    }
++
++    auto entry_slow = [&](int64_t v) -> std::pair<int64_t, int64_t> {
++      if (v < n_cut) return {(v % 5) * pop + body + v / 5, -1};
++      for (size_t si = 1; si < slices.size(); ++si) {
++        const auto &sl = slices[si];
++        if (v < sl.start + sl.len) {
++          const int64_t i = v - sl.start;
++          int64_t r = i + sl.rot;
++          if (r >= sl.wrap) r -= sl.wrap;
++          return {sl.base0 + i, sl.base1 + r};
++        }
++      }
++      return {0, -1};
++    };
++
++    const size_t open_bytes = (size_t)((n_open + 7) / 8);
++    auto mine_pk = alloc_bytes_(open_bytes);
++    auto opened_pk = alloc_bytes_(open_bytes);
++    parallel_for(pool_, (int)open_bytes, [&](int blo, int bhi) {
++      const uint8_t *bp = bit.get();
++      uint8_t *mp = mine_pk.get();
++      size_t si = 0;
++      const int64_t v_first = (int64_t)blo * 8;
++      while (si + 1 < slices.size() && slices[si].start + slices[si].len <= v_first) ++si;
++      for (int b = blo; b < bhi; ++b) {
++        const int64_t v0 = (int64_t)b * 8;
++        while (si + 1 < slices.size() && slices[si].start + slices[si].len <= v0) ++si;
++        const auto &sl = slices[si];
++        if (si > 0 && v0 >= sl.start && v0 + 8 <= sl.start + sl.len) {
++          const int64_t i0 = v0 - sl.start;
++          const uint8_t *p0 = bp + sl.base0 + i0;
++          int64_t r = i0 + sl.rot;
++          if (r >= sl.wrap) r -= sl.wrap;
++          uint8_t byte = 0;
++          if (r + 8 <= sl.wrap) {
++            const uint8_t *p1 = bp + sl.base1 + r;
++            for (int k = 0; k < 8; ++k) byte |= (uint8_t)((p0[k] ^ p1[k]) << k);
++          } else {
++            const uint8_t *p1_base = bp + sl.base1;
++            for (int k = 0; k < 8; ++k) {
++              byte |= (uint8_t)((p0[k] ^ p1_base[r]) << k);
++              if (++r == sl.wrap) r = 0;
++            }
++          }
++          mp[b] = byte;
++        } else {
++          uint8_t byte = 0;
++          const int rem = (int)std::min<int64_t>(8, n_open - v0);
++          for (int k = 0; k < rem; ++k) {
++            const auto [e0, e1] = entry_slow(v0 + k);
++            const uint8_t bitv = (uint8_t)(bp[e0] ^ (e1 >= 0 ? bp[e1] : 0u));
++            byte |= (uint8_t)(bitv << k);
++          }
++          mp[b] = byte;
++        }
++      }
++    });
++    [[maybe_unused]] bool king_split = false;
++    if constexpr (kTestHooks) {
++      if (party_ == 2) {
++        auto flip_bit = [&](int64_t pos) {
++          mine_pk[(size_t)pos >> 3] ^= (uint8_t)(1u << (pos & 7));
++        };
++        const auto &h = hooks();
++        if (h.cnc_flip_open || h.cnc_star_flip_sac_rho) flip_bit(n_cut);
++        if (h.cnc_star_flip_sac_s0 || h.cnc_star_flip_sac_both) flip_bit(n_cut + (T - 1) * t);
++        if (h.cnc_star_flip_sac_s1 || h.cnc_star_flip_sac_both) flip_bit(n_cut + 2 * (T - 1) * t);
++        if (n_cmb > 0) {
++          if (h.cnc_star_flip_bucket0 || h.cnc_star_flip_bucket_both) flip_bit(n_cut + n_sac);
++          if (h.cnc_star_flip_bucket1 || h.cnc_star_flip_bucket_both) flip_bit(n_cut + n_sac + ell);
++        }
++      }
++      king_split = hooks().cnc_king_split;
++    }
++    std::unique_ptr<uint8_t[]> peer_pk[nP + 1];
++    open_packed_(mine_pk.get(), n_open, opened_pk.get(), peer_pk, king_split);
++
++    // Sacrifice residuals in (coord in 0..1, k in 1..T-1, h in 0..t-1) order.
++    // For (coord, k, h), rho is at n_cut + (k-1)*t + h and sigma is at n_cut + ((1+coord)*(T-1)+(k-1))*t + h.
++    std::unique_ptr<uint8_t[]> res_peer_pk[nP + 1];
++    bool res_sums_ok = true;
++    if constexpr (OpenCheck::kPerPeerOperands && nP > 2) {
++      const size_t res_bytes = (size_t)((n_res + 7) / 8);
++      auto own_pk = alloc_bytes_(res_bytes);
++      auto sum_pk = alloc_bytes_(res_bytes);
++      parallel_for(pool_, (int)res_bytes, [&](int blo, int bhi) {
++        const uint8_t *bp = bit.get();
++        const uint8_t *op = opened_pk.get();
++        for (int b = blo; b < bhi; ++b) {
++          uint8_t byte = 0;
++          const int64_t rv0 = (int64_t)b * 8;
++          const int rem = (int)std::min<int64_t>(8, n_res - rv0);
++          for (int i = 0; i < rem; ++i) {
++            const int64_t rv = rv0 + i;
++            const int coord = (int)(rv / ((T - 1) * t));
++            const int64_t rem1 = rv % ((T - 1) * t);
++            const int k = (int)(rem1 / t) + 1;
++            const int64_t h = rem1 % t;
++            int64_t rpos = h + s[(size_t)k];
++            if (rpos >= t) rpos -= t;
++            const int64_t q = k * t + rpos;
++            const uint8_t rv_rho = get_bit_(op, n_cut + (k - 1) * t + h);
++            const uint8_t rv_sig = get_bit_(op, n_cut + ((1 + coord) * (T - 1) + (k - 1)) * t + h);
++            const uint8_t rb = (uint8_t)(bp[(3 + coord) * pop + h] ^ bp[(3 + coord) * pop + q] ^
++                                         (rv_rho & bp[(1 + coord) * pop + q]) ^ (rv_sig & bp[q]));
++            byte |= (uint8_t)(rb << i);
++          }
++          own_pk[b] = byte;
++        }
++      });
++      if constexpr (kTestHooks) {
++        if (hooks().cnc_flip_residual && party_ == 2) own_pk[0] ^= 1u;
++      }
++      open_packed_(own_pk.get(), n_res, sum_pk.get(), res_peer_pk);
++      for (int coord = 0; coord < 2; ++coord)
++        for (int k = 1; k < T; ++k) {
++          const int64_t rho_off = n_cut + (k - 1) * t;
++          const int64_t sig_off = n_cut + ((1 + coord) * (T - 1) + (k - 1)) * t;
++          const int64_t res_off = (coord * (T - 1) + (k - 1)) * t;
++          for (int64_t h = 0; h < t; ++h) {
++            const uint8_t claim = get_bit_(opened_pk.get(), rho_off + h) &
++                                  get_bit_(opened_pk.get(), sig_off + h);
++            res_sums_ok = res_sums_ok && get_bit_(sum_pk.get(), res_off + h) == claim;
++          }
++        }
++      agree_directly_(zr_view);
++    }
++
++    // 5. One open check over all opened values and both coordinates' sacrifice residuals.
++    const auto run_open = check_.begin(n_open);
++    const auto run_res = check_.begin(n_res);
++    check_.seal();
++    if constexpr (OpenCheck::kAgreesViews) {
++      const auto pending = abit_.take_pending_check2();
++      if (pending.any) check_.agree(pending.view);
++      if constexpr (nP > 2) check_.agree(zr_view);
++    }
++    parallel_for_aligned(pool_, (int)n_open, OpenCheck::kLaneAlign, [&](int lo, int hi) {
++      auto lane = check_.lane(run_open);
++      const uint8_t *mpk = mine_pk.get();
++      const uint8_t *opk = opened_pk.get();
++      for (size_t si = 0; si < slices.size(); ++si) {
++        const auto &sl = slices[si];
++        const int64_t a = std::max<int64_t>(lo, sl.start);
++        const int64_t b = std::min<int64_t>(hi, sl.start + sl.len);
++        if (a >= b) continue;
++        if (si == 0) {
++          for (int64_t v = a; v < b; ++v) {
++            const size_t e0 = (size_t)((v % 5) * pop + body + v / 5);
++            if constexpr (OpenCheck::kPerPeerOperands) {
++              for (int p = 1; p <= nP; ++p) if (p != party_) {
++                lane.sent(p, (int)v, mac[p][e0]);
++                lane.expected(p, (int)v, key[p][e0], get_bit_(peer_pk[p].get(), v));
++              }
++            } else {
++              block sum = zero_block;
++              for (int p = 1; p <= nP; ++p) if (p != party_)
++                sum = sum ^ mac[p][e0] ^ key[p][e0];
++              lane.put((int)v, check_.residual(get_bit_(mpk, v) ^ get_bit_(opk, v), sum));
++            }
++          }
++        } else {
++          int64_t i = a - sl.start;
++          int64_t r = i + sl.rot;
++          if (r >= sl.wrap) r -= sl.wrap;
++          if constexpr (OpenCheck::kPerPeerOperands && nP == 2) {
++            const int peer = 3 - party_;
++            const block *m0 = mac[peer].data() + sl.base0;
++            const block *m1 = mac[peer].data() + sl.base1;
++            const block *k0 = key[peer].data() + sl.base0;
++            const block *k1 = key[peer].data() + sl.base1;
++            const uint8_t *ppk = peer_pk[peer].get();
++            for (int64_t v = a; v < b; ++v, ++i) {
++              lane.sent(peer, (int)v, m0[i] ^ m1[r]);
++              lane.expected(peer, (int)v, k0[i] ^ k1[r], get_bit_(ppk, v));
++              if (++r == sl.wrap) r = 0;
++            }
++          } else {
++            for (int64_t v = a; v < b; ++v, ++i) {
++              const size_t e0 = (size_t)(sl.base0 + i), e1 = (size_t)(sl.base1 + r);
++              if constexpr (OpenCheck::kPerPeerOperands) {
++                for (int p = 1; p <= nP; ++p) if (p != party_) {
++                  lane.sent(p, (int)v, mac[p][e0] ^ mac[p][e1]);
++                  lane.expected(p, (int)v, key[p][e0] ^ key[p][e1], get_bit_(peer_pk[p].get(), v));
++                }
++              } else {
++                block sum = zero_block;
++                for (int p = 1; p <= nP; ++p) if (p != party_)
++                  sum = sum ^ mac[p][e0] ^ key[p][e0] ^ mac[p][e1] ^ key[p][e1];
++                lane.put((int)v, check_.residual(get_bit_(mpk, v) ^ get_bit_(opk, v), sum));
++              }
++              if (++r == sl.wrap) r = 0;
++            }
++          }
++        }
++      }
++      check_.merge(lane);
++    });
++    parallel_for_aligned(pool_, (int)n_res, OpenCheck::kLaneAlign, [&](int lo, int hi) {
++      auto lane = check_.lane(run_res);
++      const uint8_t *bp = bit.get();
++      const uint8_t *opk = opened_pk.get();
++      for (int coord = 0; coord < 2; ++coord) {
++        const size_t c_off = (size_t)(3 + coord) * (size_t)pop;
++        const size_t b_off = (size_t)(1 + coord) * (size_t)pop;
++        const uint8_t *bc = bp + c_off;
++        const uint8_t *bb = bp + b_off;
++        for (int k = 1; k < T; ++k) {
++          const int64_t sl_start = (int64_t)(coord * (T - 1) + (k - 1)) * t;
++          const int64_t a = std::max<int64_t>(lo, sl_start);
++          const int64_t b = std::min<int64_t>(hi, sl_start + t);
++          if (a >= b) continue;
++          const int64_t rho_base = n_cut + (int64_t)(k - 1) * t;
++          const int64_t sig_base = n_cut + (int64_t)((1 + coord) * (T - 1) + (k - 1)) * t;
++          int64_t h = a - sl_start;
++          int64_t rpos = h + s[(size_t)k];
++          if (rpos >= t) rpos -= t;
++          const size_t k_off = (size_t)k * (size_t)t;
++          if constexpr (OpenCheck::kPerPeerOperands && nP == 2) {
++            const int peer = 3 - party_;
++            const block *mc_h = mac[peer].data() + c_off;
++            const block *mc_k = mc_h + k_off;
++            const block *mb_k = mac[peer].data() + b_off + k_off;
++            const block *ma_k = mac[peer].data() + k_off;
++            const block *kc_h = key[peer].data() + c_off;
++            const block *kc_k = kc_h + k_off;
++            const block *kb_k = key[peer].data() + b_off + k_off;
++            const block *ka_k = key[peer].data() + k_off;
++            const uint8_t *bc_k = bc + k_off;
++            const uint8_t *bb_k = bb + k_off;
++            const uint8_t *ba_k = bp + k_off;
++            for (int64_t rv = a; rv < b; ++rv, ++h) {
++              const uint8_t r = get_bit_(opk, rho_base + h);
++              const uint8_t g = get_bit_(opk, sig_base + h);
++              const block sr = select_mask[r];
++              const block sg = select_mask[g];
++              const block mres = mc_h[h] ^ mc_k[rpos] ^ (mb_k[rpos] & sr) ^ (ma_k[rpos] & sg);
++              const block kres = kc_h[h] ^ kc_k[rpos] ^ (kb_k[rpos] & sr) ^ (ka_k[rpos] & sg);
++              const uint8_t own = (uint8_t)(bc[h] ^ bc_k[rpos] ^ (r & bb_k[rpos]) ^ (g & ba_k[rpos]));
++              const uint8_t theirs = (uint8_t)(own ^ (r & g));
++              lane.sent(peer, (int)rv, mres);
++              lane.expected(peer, (int)rv, kres, theirs);
++              if (++rpos == t) rpos = 0;
++            }
++          } else {
++            for (int64_t rv = a; rv < b; ++rv, ++h) {
++              const uint8_t r = get_bit_(opk, rho_base + h);
++              const uint8_t g = get_bit_(opk, sig_base + h);
++              const block sr = select_mask[r];
++              const block sg = select_mask[g];
++              const size_t q = k_off + (size_t)rpos;
++              const uint8_t own = (uint8_t)(bc[h] ^ bc[q] ^ (r & bb[q]) ^ (g & bp[q]));
++              const uint8_t claim = (uint8_t)(r & g);
++              if constexpr (OpenCheck::kPerPeerOperands) {
++                for (int p = 1; p <= nP; ++p) if (p != party_) {
++                  const block *mp = mac[p].data(), *kp = key[p].data();
++                  const block mres = mp[c_off + h] ^ mp[c_off + q] ^ (mp[b_off + q] & sr) ^ (mp[q] & sg);
++                  const block kres = kp[c_off + h] ^ kp[c_off + q] ^ (kp[b_off + q] & sr) ^ (kp[q] & sg);
++                  lane.sent(p, (int)rv, mres);
++                  lane.expected(p, (int)rv, kres, get_bit_(res_peer_pk[p].get(), rv));
++                }
++              } else {
++                block sum = zero_block;
++                for (int p = 1; p <= nP; ++p) if (p != party_) {
++                  const block *mp = mac[p].data(), *kp = key[p].data();
++                  sum = sum ^ mp[c_off + h] ^ mp[c_off + q] ^ (mp[b_off + q] & sr) ^ (mp[q] & sg) ^
++                        kp[c_off + h] ^ kp[c_off + q] ^ (kp[b_off + q] & sr) ^ (kp[q] & sg);
++                }
++                lane.put((int)rv, check_.residual(own ^ claim, sum));
++              }
++              if (++rpos == t) rpos = 0;
++            }
++          }
++        }
++      }
++      check_.merge(lane);
++    });
++    check_.check_result();
++    if constexpr (!OpenCheck::kAgreesViews) abit_.settle_check2();
++    expecting(res_sums_ok, "cut-and-choose-star: a sacrificed pair does not match");
++    for (int64_t i = 0; i < P.cut; ++i) {
++      const uint8_t a = get_bit_(opened_pk.get(), 5 * i);
++      const uint8_t b0 = get_bit_(opened_pk.get(), 5 * i + 1);
++      const uint8_t b1 = get_bit_(opened_pk.get(), 5 * i + 2);
++      const uint8_t c0 = get_bit_(opened_pk.get(), 5 * i + 3);
++      const uint8_t c1 = get_bit_(opened_pk.get(), 5 * i + 4);
++      expecting((a & b0) == c0 && (a & b1) == c1, "cut-and-choose-star: a cut star is incorrect");
++    }
++
++    // Release temporary check buffers before allocating output bank storage.
++    bit.reset();
++    mine_pk.reset();
++    for (int p = 1; p <= nP; ++p) {
++      peer_pk[p].reset();
++      res_peer_pk[p].reset();
++    }
++
++    // 6. Combine buckets directly into bank_mac_, release mac before
++    //    allocating bank_key_, then combine key into bank_key_.
++    auto combine_side = [&](BlockVec src_arr[nP + 1], BlockVec dst_arr[nP + 1]) {
++      for (int p = 1; p <= nP; ++p) if (p != party_)
++        dst_arr[p].resize((size_t)(5 * ell));
++      if (ell <= 0) return;
++      const int per_peer = std::max(1, (int)pool_->size() / (nP - 1));
++      const int64_t step = (ell + per_peer - 1) / per_peer;
++      const uint8_t *opk = opened_pk.get();
++      const int64_t d_base = n_cut + n_sac;
++      const size_t sp = (size_t)pop;
++      const size_t se = (size_t)ell;
++      vector<future<void>> res;
++      for (int p = 1; p <= nP; ++p) if (p != party_)
++        for (int64_t i0 = 0; i0 < ell; i0 += step) {
++          const int64_t i1 = std::min(i0 + step, ell);
++          res.push_back(pool_->enqueue([&, p, i0, i1]() {
++            const block *src = src_arr[p].data();
++            block *dst = dst_arr[p].data();
++            const size_t cnt = (size_t)(i1 - i0);
++            memcpy(dst + se + (size_t)i0, src + sp + (size_t)i0, cnt * sizeof(block));
++            memcpy(dst + 2 * se + (size_t)i0, src + 2 * sp + (size_t)i0, cnt * sizeof(block));
++            if (B == 1) {
++              memcpy(dst + (size_t)i0, src + (size_t)i0, cnt * sizeof(block));
++              memcpy(dst + 3 * se + (size_t)i0, src + 3 * sp + (size_t)i0, cnt * sizeof(block));
++              memcpy(dst + 4 * se + (size_t)i0, src + 4 * sp + (size_t)i0, cnt * sizeof(block));
++              return;
++            }
++            const block *sa_0 = src;
++            const block *sc0_0 = src + 3 * sp;
++            const block *sc1_0 = src + 4 * sp;
++            block *da = dst;
++            block *dc0 = dst + 3 * se;
++            block *dc1 = dst + 4 * se;
++            const int max_m = B - 1;
++            int64_t rpos_stk[16], d0_stk[16];
++            const block *sa_stk[16], *sc0_stk[16], *sc1_stk[16];
++            std::vector<int64_t> rpos_vec, d0_vec;
++            std::vector<const block *> sa_vec, sc0_vec, sc1_vec;
++            int64_t *rpos = rpos_stk, *d0_off = d0_stk;
++            const block **sa_m = sa_stk, **sc0_m = sc0_stk, **sc1_m = sc1_stk;
++            if (max_m > 16) {
++              rpos_vec.resize((size_t)max_m);
++              d0_vec.resize((size_t)max_m);
++              sa_vec.resize((size_t)max_m);
++              sc0_vec.resize((size_t)max_m);
++              sc1_vec.resize((size_t)max_m);
++              rpos = rpos_vec.data();
++              d0_off = d0_vec.data();
++              sa_m = sa_vec.data();
++              sc0_m = sc0_vec.data();
++              sc1_m = sc1_vec.data();
++            }
++            for (int m = 1; m < B; ++m) {
++              const size_t k = (size_t)(m - 1);
++              int64_t r = i0 + bk.rot[(size_t)m];
++              if (r >= ell) r -= ell;
++              rpos[k] = r;
++              d0_off[k] = d_base + (int64_t)(k * 2) * ell;
++              const size_t m_off = (size_t)m * se;
++              sa_m[k] = src + m_off;
++              sc0_m[k] = src + 3 * sp + m_off;
++              sc1_m[k] = src + 4 * sp + m_off;
++            }
++            for (int64_t j = i0; j < i1; ++j) {
++              block ma = sa_0[j];
++              block mc0 = sc0_0[j];
++              block mc1 = sc1_0[j];
++              for (int k = 0; k < max_m; ++k) {
++                const int64_t r = rpos[k];
++                const block am = sa_m[k][r];
++                const int64_t d0 = d0_off[k] + j;
++                const block sel0 = select_mask[get_bit_(opk, d0)];
++                const block sel1 = select_mask[get_bit_(opk, d0 + ell)];
++                ma = ma ^ am;
++                mc0 = mc0 ^ sc0_m[k][r] ^ (am & sel0);
++                mc1 = mc1 ^ sc1_m[k][r] ^ (am & sel1);
++                int64_t nr = r + 1;
++                if (nr == ell) nr = 0;
++                rpos[k] = nr;
++              }
++              da[j] = ma;
++              dc0[j] = mc0;
++              dc1[j] = mc1;
++            }
++          }));
++        }
++      joinNclean(res);
++    };
++    combine_side(mac, bank_mac_);
++    for (int p = 1; p <= nP; ++p) BlockVec().swap(mac[p]);
++    combine_side(key, bank_key_);
++    for (int p = 1; p <= nP; ++p) BlockVec().swap(key[p]);
++    bank_ell_ = ell;
++    bank_pos_ = 0;
++  }
++};
++
++EMP_AG_NAMESPACE_END
++#endif  // EMP_AG_BACKEND_TRIPLE_CUT_AND_CHOOSE_STAR_TRIPLES_H__

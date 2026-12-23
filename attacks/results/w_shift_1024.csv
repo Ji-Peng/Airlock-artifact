@@ -1,0 +1,6 @@
+attack,param,trial,seed,queries,aborts,reuses,batch_size,offline_mode,key_recovered,wall_time_s,notes
+w_shift,1024,0,2024,8010,,,,,True,12.5294,avg_per_coeff=7.82
+w_shift,1024,1,2025,7974,,,,,True,12.0601,avg_per_coeff=7.79
+w_shift,1024,2,2026,7941,,,,,True,12.4233,avg_per_coeff=7.75
+w_shift,1024,3,2027,7895,,,,,True,13.1769,avg_per_coeff=7.71
+w_shift,1024,4,2028,7972,,,,,True,13.2226,avg_per_coeff=7.79

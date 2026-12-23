@@ -1,0 +1,490 @@
+diff --git a/emp-ag/backend/ashare/joint_lpn.h b/emp-ag/backend/ashare/joint_lpn.h
+index 35c83f4..2a7af59 100644
+--- a/emp-ag/backend/ashare/joint_lpn.h
++++ b/emp-ag/backend/ashare/joint_lpn.h
+@@ -7,7 +7,17 @@
+ // holding S_s[i] for every stream s, so each index of A reads one row for all streams.
+ //
+ #include "emp-tool/emp-tool.h"
++#include "emp-ag/backend/common/runtime.h"
++#include <algorithm>
+ #include <cstdint>
++#include <cstdio>
++#include <vector>
++#if defined(__AVX2__) || defined(__AVX512F__)
++#include <immintrin.h>
++#endif
++#if defined(__linux__)
++#include <unistd.h>
++#endif
+ #include "emp-ag/backend/common/test_hooks.h"
+ 
+ EMP_AG_NAMESPACE_BEGIN
+@@ -33,6 +43,33 @@ inline void lpn_prefetch_row(const block *row) {
+ 	for (int b = 0; b < kRow; b += 4) __builtin_prefetch(row + b, 0, 3);
+ }
+ 
++// Best-effort per-CCD / shared L3 cache size in bytes, cached once per process.
++// Used to select the minimum table partition count whose slices fit in L3.
++inline int64_t lpn_detect_l3_bytes() {
++	static const int64_t cached = []() -> int64_t {
++#if defined(__linux__)
++		if (FILE *f = std::fopen("/sys/devices/system/cpu/cpu0/cache/index3/size", "r")) {
++			unsigned long long val = 0;
++			char unit = 0;
++			const int got = std::fscanf(f, "%llu%c", &val, &unit);
++			std::fclose(f);
++			if (got >= 1 && val > 0) {
++				if (got >= 2 && (unit == 'K' || unit == 'k')) val <<= 10;
++				else if (got >= 2 && (unit == 'M' || unit == 'm')) val <<= 20;
++				else if (got >= 2 && (unit == 'G' || unit == 'g')) val <<= 30;
++				if (val >= (1ULL << 20)) return (int64_t)val;
++			}
++		}
++#ifdef _SC_LEVEL3_CACHE_SIZE
++		const long sc = sysconf(_SC_LEVEL3_CACHE_SIZE);
++		if (sc >= (1L << 20)) return (int64_t)sc;
++#endif
++#endif
++		return 32LL << 20;
++	}();
++	return cached;
++}
++
+ // The joint fold: for each output row j < n_rows and every stream s < K,
+ // o[s][j] ^= XOR_{l < 10} table[(w[10j + l] & mask) * kRow + s].
+ template <int K, int kRow>
+@@ -40,6 +77,27 @@ inline void lpn_fold_rows(block *const o[K], const uint32_t *w, int64_t n_rows,
+                           const block *table, uint32_t mask) {
+ 	constexpr int d = 10;       // indices per output row, as emp-ot's Ferret LPN
+ 	constexpr int kAhead = 8;   // prefetch distance, in output rows
++#if defined(__AVX2__)
++	if constexpr (K == 2 && kRow == 2) {
++		block *a0 = o[0];
++		block *a1 = o[1];
++		const __m256i *tp = reinterpret_cast<const __m256i *>(table);
++		for (int64_t j = 0; j < n_rows; ++j) {
++			if (j + kAhead < n_rows) {
++				const uint32_t *wa = w + (j + kAhead) * d;
++				for (int l = 0; l < d; ++l)
++					__builtin_prefetch(tp + (size_t)(wa[l] & mask), 0, 3);
++			}
++			__m256i acc = _mm256_set_m128i(a1[j], a0[j]);
++			const uint32_t *wj = w + j * d;
++			for (int l = 0; l < d; ++l)
++				acc = _mm256_xor_si256(acc, _mm256_load_si256(tp + (size_t)(wj[l] & mask)));
++			a0[j] = _mm256_castsi256_si128(acc);
++			a1[j] = _mm256_extracti128_si256(acc, 1);
++		}
++		return;
++	}
++#endif
+ 	for (int64_t j = 0; j < n_rows; ++j) {
+ 		if (j + kAhead < n_rows) {
+ 			const uint32_t *wa = w + (j + kAhead) * d;
+@@ -57,5 +115,333 @@ inline void lpn_fold_rows(block *const o[K], const uint32_t *w, int64_t n_rows,
+ 	}
+ }
+ 
++// Reusable scratch for cache-blocked partitioned joint LPN folds (stores only
++// partitions 1..P-1; partition 0 is folded immediately in L1-resident sub-blocks).
++struct LpnPartitionScratch {
++	struct Worker {
++		default_init_vector<uint32_t> idx[3];
++		default_init_vector<uint8_t> cnt[3];
++	};
++	std::vector<Worker> workers;
++	void release() { std::vector<Worker>().swap(workers); }
++};
++
++#if defined(__AVX2__)
++// Branchless tree-XOR fold of `c` table rows into `acc`, using an L1-resident
++// zero row for unused slots up to `KUnroll` and a rare tail loop past `KUnroll`.
++template <int KUnroll>
++inline __m256i lpn_fold_row_avx2_(__m256i acc, const __m256i *tp,
++                                  const __m256i *zr, const uint32_t *ip,
++                                  uint8_t c) {
++	__m256i r0 = _mm256_load_si256((c > 0) ? (tp + ip[0]) : zr);
++	__m256i r1 = _mm256_load_si256((c > 1) ? (tp + ip[1]) : zr);
++	__m256i r2 = _mm256_load_si256((c > 2) ? (tp + ip[2]) : zr);
++	__m256i r3 = _mm256_load_si256((c > 3) ? (tp + ip[3]) : zr);
++	acc = _mm256_xor_si256(acc, _mm256_xor_si256(_mm256_xor_si256(r0, r1),
++	                                             _mm256_xor_si256(r2, r3)));
++	if constexpr (KUnroll == 5) {
++		__m256i r4 = _mm256_load_si256((c > 4) ? (tp + ip[4]) : zr);
++		acc = _mm256_xor_si256(acc, r4);
++	} else if constexpr (KUnroll == 7) {
++		__m256i r4 = _mm256_load_si256((c > 4) ? (tp + ip[4]) : zr);
++		__m256i r5 = _mm256_load_si256((c > 5) ? (tp + ip[5]) : zr);
++		__m256i r6 = _mm256_load_si256((c > 6) ? (tp + ip[6]) : zr);
++		acc = _mm256_xor_si256(acc, _mm256_xor_si256(_mm256_xor_si256(r4, r5), r6));
++	}
++	if (__builtin_expect(c > KUnroll, 0)) {
++		for (uint8_t m = KUnroll; m < c; ++m)
++			acc = _mm256_xor_si256(acc, _mm256_load_si256(tp + ip[m]));
++	}
++	return acc;
++}
++#endif
++
++// Cache-blocked joint LPN fold over `n_trees` consecutive trees starting at global
++// counter `G0` for K == 2, kRow == 2. Partitions the k-row table into P = 2^LogP
++// slices (LogP = 1 for P = 2, LogP = 2 for P = 4) so each slice fits in L3.
++// Pass 0 fuses leaf generation (`fill_tree(rel)`) with folding slice 0 in L1
++// sub-blocks while packing indices for slices 1..P-1; subsequent passes sweep
++// slices 1..P-1 across all workers. Output is bit-identical to lpn_fold_rows.
++template <int LogP, typename FillTree>
++inline void lpn_fold_trees_partitioned_k2(ThreadPool *pool, block *const dst[2],
++                                          const block &seed, uint64_t G0,
++                                          int64_t n_trees, int64_t chunk,
++                                          uint64_t bpc, const block *table,
++                                          int64_t k, LpnPartitionScratch &scratch,
++                                          FillTree &&fill_tree,
++                                          int64_t tile_trees) {
++	static_assert(LogP == 1 || LogP == 2, "lpn_fold_trees_partitioned_k2 supports P = 2 or 4");
++	constexpr int d = 10;
++	constexpr int P = 1 << LogP;
++	[[maybe_unused]] constexpr int KUnroll = (LogP == 1) ? 7 : 5;
++	constexpr int KPref = (LogP == 1) ? 32 : 24;
++	constexpr int64_t kSub = 256;
++	[[maybe_unused]] const uint32_t mask = (uint32_t)(k - 1);
++	const uint32_t slice_k = (uint32_t)(k >> LogP);
++	const uint32_t lmask = slice_k - 1;
++	int logk = 0;
++	for (int64_t v = k; v > 1; v >>= 1) ++logk;
++	[[maybe_unused]] const int shift = logk - LogP;
++	const int W = std::max(1, (int)pool->size());
++	const int64_t actual_tile = std::min(tile_trees, n_trees);
++	const int64_t max_tw = (actual_tile + W - 1) / W;
++	const int64_t max_rows = max_tw * chunk;
++	const size_t init_cap = (size_t)((max_rows * d) / P + (max_rows * d) / (P * 4) + 8192);
++
++	if ((int)scratch.workers.size() < W) scratch.workers.resize((size_t)W);
++	for (int w = 0; w < W; ++w) {
++		auto &wk = scratch.workers[(size_t)w];
++		for (int q = 0; q < P - 1; ++q) {
++			if (wk.cnt[q].size() < (size_t)max_rows) wk.cnt[q].resize((size_t)max_rows);
++			if (wk.idx[q].size() < init_cap) wk.idx[q].resize(init_cap);
++		}
++	}
++
++	for (int64_t tb = 0; tb < n_trees; tb += actual_tile) {
++		const int64_t nt = std::min(actual_tile, n_trees - tb);
++		// Pass 0: generate cGGM leaves, split index words (slice 0 into L1 buffer,
++		// slices 1..P-1 into reusable worker scratch), and fold slice 0 immediately.
++		{
++			vector<future<void>> futs;
++			futs.reserve((size_t)W);
++			for (int w = 0; w < W; ++w) {
++				const int64_t lo = tb + (nt * w) / W;
++				const int64_t hi = tb + (nt * (w + 1)) / W;
++				if (lo >= hi) continue;
++				futs.push_back(pool->enqueue([&, w, lo, hi]() {
++#if defined(__AVX2__)
++					alignas(64) const __m256i zr = _mm256_setzero_si256();
++					const __m256i *tp0 = reinterpret_cast<const __m256i *>(table);
++#endif
++					// 4 trailing zero blocks keep 64-byte unaligned loads in bounds.
++					BlockVec words((size_t)bpc + 4);
++					for (size_t z = 0; z < 4; ++z) words[(size_t)bpc + z] = zero_block;
++					alignas(64) uint32_t p0_idx[kSub * d + KPref + 32];
++					alignas(64) uint8_t p0_cnt[kSub];
++
++					auto &wk = scratch.workers[(size_t)w];
++					size_t pos[P - 1] = {};
++#if defined(__AVX512F__)
++					const __m512i v_lmask = _mm512_set1_epi32((int)lmask);
++					const __m512i v_b0 = _mm512_set1_epi32((int)slice_k);
++					const __m512i v_b1 = _mm512_set1_epi32((int)(slice_k << 1));
++#endif
++					for (int64_t i = lo; i < hi; ++i) {
++						const int64_t ti = i - lo;
++						fill_tree(i);
++						lpn_tree_words(seed, G0 + (uint64_t)i, bpc, words.data());
++						const uint32_t *wp_tree = reinterpret_cast<const uint32_t *>(words.data());
++						for (int q = 0; q < P - 1; ++q) {
++							const size_t need = pos[q] + (size_t)chunk * d + (size_t)KPref + 32;
++							if (__builtin_expect(need > wk.idx[q].size(), 0))
++								wk.idx[q].resize(wk.idx[q].size() * 2 + (size_t)chunk * d + 4096);
++						}
++						uint32_t *ip_out[P - 1];
++						uint8_t *cp_tree[P - 1];
++						for (int q = 0; q < P - 1; ++q) {
++							ip_out[q] = wk.idx[q].data();
++							cp_tree[q] = wk.cnt[q].data() + (size_t)ti * (size_t)chunk;
++						}
++						block *a0 = dst[0] + i * chunk;
++						block *a1 = dst[1] + i * chunk;
++
++						for (int64_t base = 0; base < chunk; base += kSub) {
++							const int64_t n = std::min(kSub, chunk - base);
++							const uint32_t *wp = wp_tree + base * d;
++							size_t pos0 = 0;
++							if constexpr (LogP == 1) {
++								uint32_t *idx1 = ip_out[0];
++								uint8_t *c1p = cp_tree[0] + base;
++								size_t pos1 = pos[0];
++								for (int64_t j = 0; j < n; ++j) {
++#if defined(__AVX512F__)
++									__m512i v = _mm512_loadu_si512(wp + j * d);
++									__mmask16 m1 = _mm512_test_epi32_mask(v, v_b0) & 0x3ff;
++									__mmask16 m0 = (~m1) & 0x3ff;
++									__m512i vl = _mm512_and_si512(v, v_lmask);
++									_mm512_mask_compressstoreu_epi32(p0_idx + pos0, m0, vl);
++									_mm512_mask_compressstoreu_epi32(idx1 + pos1, m1, vl);
++									const int c0 = __builtin_popcount(m0);
++									pos0 += (size_t)c0;
++									pos1 += (size_t)(d - c0);
++									p0_cnt[j] = (uint8_t)c0;
++									c1p[j] = (uint8_t)(d - c0);
++#else
++									const uint32_t *wj = wp + j * d;
++									const size_t s0 = pos0, s1 = pos1;
++									for (int l = 0; l < d; ++l) {
++										const uint32_t idx = wj[l] & mask;
++										const uint32_t bit = idx >> shift;
++										const uint32_t li = idx & lmask;
++										p0_idx[pos0] = li;
++										pos0 += (bit ^ 1U);
++										idx1[pos1] = li;
++										pos1 += bit;
++									}
++									p0_cnt[j] = (uint8_t)(pos0 - s0);
++									c1p[j] = (uint8_t)(pos1 - s1);
++#endif
++								}
++								pos[0] = pos1;
++							} else {
++#if defined(__AVX512F__)
++								uint32_t *idx1 = ip_out[0], *idx2 = ip_out[1], *idx3 = ip_out[2];
++#endif
++								uint8_t *c1p = cp_tree[0] + base;
++								uint8_t *c2p = cp_tree[1] + base;
++								uint8_t *c3p = cp_tree[2] + base;
++								for (int64_t j = 0; j < n; ++j) {
++#if defined(__AVX512F__)
++									__m512i v = _mm512_loadu_si512(wp + j * d);
++									__mmask16 b0 = _mm512_test_epi32_mask(v, v_b0);
++									__mmask16 b1 = _mm512_test_epi32_mask(v, v_b1);
++									__mmask16 m0 = (~b1 & ~b0) & 0x3ff;
++									__mmask16 m1 = (~b1 &  b0) & 0x3ff;
++									__mmask16 m2 = ( b1 & ~b0) & 0x3ff;
++									__mmask16 m3 = ( b1 &  b0) & 0x3ff;
++									__m512i vl = _mm512_and_si512(v, v_lmask);
++									_mm512_mask_compressstoreu_epi32(p0_idx + pos0, m0, vl);
++									_mm512_mask_compressstoreu_epi32(idx1 + pos[0], m1, vl);
++									_mm512_mask_compressstoreu_epi32(idx2 + pos[1], m2, vl);
++									_mm512_mask_compressstoreu_epi32(idx3 + pos[2], m3, vl);
++									const int c0 = __builtin_popcount(m0);
++									const int c1 = __builtin_popcount(m1);
++									const int c2 = __builtin_popcount(m2);
++									const int c3 = __builtin_popcount(m3);
++									pos0 += (size_t)c0;
++									pos[0] += (size_t)c1;
++									pos[1] += (size_t)c2;
++									pos[2] += (size_t)c3;
++									p0_cnt[j] = (uint8_t)c0;
++									c1p[j] = (uint8_t)c1;
++									c2p[j] = (uint8_t)c2;
++									c3p[j] = (uint8_t)c3;
++#else
++									const uint32_t *wj = wp + j * d;
++									const size_t s0 = pos0, s1 = pos[0], s2 = pos[1], s3 = pos[2];
++									for (int l = 0; l < d; ++l) {
++										const uint32_t idx = wj[l] & mask;
++										const uint32_t p = idx >> shift;
++										const uint32_t li = idx & lmask;
++										if (p == 0) p0_idx[pos0++] = li;
++										else        ip_out[p - 1][pos[p - 1]++] = li;
++									}
++									p0_cnt[j] = (uint8_t)(pos0 - s0);
++									c1p[j] = (uint8_t)(pos[0] - s1);
++									c2p[j] = (uint8_t)(pos[1] - s2);
++									c3p[j] = (uint8_t)(pos[2] - s3);
++#endif
++								}
++							}
++							for (size_t z = 0; z < (size_t)KPref + 16; ++z) p0_idx[pos0 + z] = 0U;
++							block *b0 = a0 + base;
++							block *b1 = a1 + base;
++							size_t p0 = 0;
++#if defined(__AVX2__)
++							for (int z = 0; z < KPref; ++z)
++								__builtin_prefetch(tp0 + p0_idx[z], 0, 3);
++							for (int64_t j = 0; j < n; ++j) {
++								const uint8_t c = p0_cnt[j];
++								const uint32_t *pfp = p0_idx + p0 + KPref;
++								__builtin_prefetch(tp0 + pfp[0], 0, 3);
++								__builtin_prefetch(tp0 + pfp[1], 0, 3);
++								__builtin_prefetch(tp0 + pfp[2], 0, 3);
++								__builtin_prefetch(tp0 + pfp[3], 0, 3);
++								if constexpr (LogP == 1) {
++									__builtin_prefetch(tp0 + pfp[4], 0, 3);
++									__builtin_prefetch(tp0 + pfp[5], 0, 3);
++								}
++								__m256i acc = _mm256_set_m128i(b1[j], b0[j]);
++								acc = lpn_fold_row_avx2_<KUnroll>(acc, tp0, &zr, p0_idx + p0, c);
++								p0 += c;
++								b0[j] = _mm256_castsi256_si128(acc);
++								b1[j] = _mm256_extracti128_si256(acc, 1);
++							}
++#else
++							for (int64_t j = 0; j < n; ++j) {
++								const uint8_t c = p0_cnt[j];
++								if (!c) continue;
++								block acc0 = b0[j], acc1 = b1[j];
++								for (uint8_t m = 0; m < c; ++m) {
++									__builtin_prefetch(table + (size_t)p0_idx[p0 + KPref] * 2, 0, 3);
++									const block *row = table + (size_t)p0_idx[p0] * 2;
++									acc0 = acc0 ^ row[0];
++									acc1 = acc1 ^ row[1];
++									++p0;
++								}
++								b0[j] = acc0;
++								b1[j] = acc1;
++							}
++#endif
++						}
++					}
++					for (int q = 0; q < P - 1; ++q)
++						for (size_t z = 0; z < (size_t)KPref + 16; ++z)
++							wk.idx[q][pos[q] + z] = 0U;
++				}));
++			}
++			joinNclean(futs);
++		}
++		// Passes 1..P-1: sweep each remaining table slice across all workers.
++		for (int p = 1; p < P; ++p) {
++			const block *table_p = table + (size_t)p * (size_t)slice_k * 2;
++			vector<future<void>> futs;
++			futs.reserve((size_t)W);
++			for (int w = 0; w < W; ++w) {
++				const int64_t lo = tb + (nt * w) / W;
++				const int64_t hi = tb + (nt * (w + 1)) / W;
++				if (lo >= hi) continue;
++				const int64_t nrows = (hi - lo) * chunk;
++				const uint8_t *cp = scratch.workers[(size_t)w].cnt[p - 1].data();
++				const uint32_t *ip = scratch.workers[(size_t)w].idx[p - 1].data();
++				futs.push_back(pool->enqueue([&, lo, nrows, table_p, cp, ip]() {
++					block *a0 = dst[0] + lo * chunk;
++					block *a1 = dst[1] + lo * chunk;
++					size_t pos = 0;
++#if defined(__AVX2__)
++					alignas(64) const __m256i zr = _mm256_setzero_si256();
++					const __m256i *tpp = reinterpret_cast<const __m256i *>(table_p);
++					for (int z = 0; z < KPref; ++z)
++						__builtin_prefetch(tpp + ip[z], 0, 3);
++					for (int64_t j = 0; j < nrows; ++j) {
++						const uint8_t c = cp[j];
++						const uint32_t *pfp = ip + pos + KPref;
++						__builtin_prefetch(tpp + pfp[0], 0, 3);
++						__builtin_prefetch(tpp + pfp[1], 0, 3);
++						__builtin_prefetch(tpp + pfp[2], 0, 3);
++						__builtin_prefetch(tpp + pfp[3], 0, 3);
++						if constexpr (LogP == 1) {
++							__builtin_prefetch(tpp + pfp[4], 0, 3);
++							__builtin_prefetch(tpp + pfp[5], 0, 3);
++						}
++						__m256i acc = _mm256_set_m128i(a1[j], a0[j]);
++						acc = lpn_fold_row_avx2_<KUnroll>(acc, tpp, &zr, ip + pos, c);
++						pos += c;
++						a0[j] = _mm256_castsi256_si128(acc);
++						a1[j] = _mm256_extracti128_si256(acc, 1);
++					}
++#else
++					for (int64_t j = 0; j < nrows; ++j) {
++						const uint8_t c = cp[j];
++						if (!c) continue;
++						block acc0 = a0[j], acc1 = a1[j];
++						for (uint8_t m = 0; m < c; ++m) {
++							__builtin_prefetch(table_p + (size_t)ip[pos + KPref] * 2, 0, 3);
++							const block *row = table_p + (size_t)ip[pos] * 2;
++							acc0 = acc0 ^ row[0];
++							acc1 = acc1 ^ row[1];
++							++pos;
++						}
++						a0[j] = acc0;
++						a1[j] = acc1;
++					}
++#endif
++				}));
++			}
++			joinNclean(futs);
++		}
++	}
++}
++
+ EMP_AG_NAMESPACE_END
+ #endif  // EMP_AG_BACKEND_ASHARE_JOINT_LPN_H__
+diff --git a/emp-ag/backend/ashare/silent_ferret_mint.h b/emp-ag/backend/ashare/silent_ferret_mint.h
+index 3ebebf4..63a7f46 100644
+--- a/emp-ag/backend/ashare/silent_ferret_mint.h
++++ b/emp-ag/backend/ashare/silent_ferret_mint.h
+@@ -138,6 +138,7 @@ class SilentFerretMint {
+ 		bpc_ = Lpn<AuthValueFerret, 10>((int)k_).blocks_per_chunk(chunk_);
+ 		seed_ = RO("emp-ag:ashare-lpn", session_id).squeeze_block();
+ 		table_.resize((size_t)k_ * kRow);
++		planned_remaining_ = planned_sender_cots;
+ 		for (int s = 0; s < K; ++s) tail_[s].resize((size_t)chunk_);
+ 	}
+ 
+@@ -200,6 +201,10 @@ class SilentFerretMint {
+ 				done = ext_len;
+ 			}
+ 		}
++		if (planned_remaining_ >= 0) {
++			planned_remaining_ = std::max<int64_t>(0, planned_remaining_ - ext_len);
++			if (planned_remaining_ <= tail_n_) part_scratch_.release();
++		}
+ #ifdef EMP_AG_TEST_HOOKS
+ 		if (hooks().split_choice) test_split_choice_(MAC, KEY, ext_len, dxor);
+ 		++test_draws_;
+@@ -235,8 +240,10 @@ class SilentFerretMint {
+ 	LpnTableBlockVec table_;                         // the transposed S of the current round
+ 	uint64_t table_round_ = ~0ULL;
+ 	int64_t tree_ = 0;                               // the current round's next tree
++	int64_t planned_remaining_ = -1;                 // remaining planned COTs (-1 if uncounted)
+ 	BlockVec tail_[K];                               // the last tree, folded
+ 	int64_t tail_off_ = 0, tail_n_ = 0;              // its unused part
++	LpnPartitionScratch part_scratch_;               // reusable scratch for partitioned LPN
+ 	std::vector<uint8_t> fix_out_[nP + 1], fix_in_[nP + 1];
+ 	std::vector<uint8_t> tail_x_[nP + 1];            // split_tail's targets, per peer
+ #ifdef EMP_AG_TEST_HOOKS
+@@ -292,12 +299,35 @@ class SilentFerretMint {
+ 		return v.data();
+ 	}
+ 
+-	// Trees [tree0, tree0 + n) of the current round into dst[s] + (i * chunk_): every
+-	// stream's leaves, then the joint fold, a tree at a time so its leaves stay in cache.
++	// Trees [tree0, tree0 + n) of the current round into dst[s] + (i * chunk_):
++	// selects cache-blocked partitioned LPN (P = 2 or P = 4) when the joint
++	// table exceeds half of L3 cache.
+ 	void produce_and_fold_(block *const dst[K], int64_t tree0, int64_t n) {
+ 		const uint64_t round = st_[0]->current_round();
+ 		const block *table = table_.data();
+ 		const uint32_t mask = (uint32_t)(k_ - 1);
++
++		if constexpr (K == 2 && kRow == 2) {
++			const int64_t table_bytes = k_ * (int64_t)kRow * (int64_t)sizeof(block);
++			const int64_t l3_bytes = lpn_detect_l3_bytes();
++			if (k_ >= 16 && n >= 64 && table_bytes > l3_bytes / 2) {
++				auto fill_tree = [&](int64_t rel) {
++					const int64_t tree = tree0 + rel;
++					for (int s = 0; s < K; ++s)
++						st_[s]->produce_range_leaves(dst[s] + rel * chunk_, tree, 1);
++				};
++				if (table_bytes <= l3_bytes) {
++					lpn_fold_trees_partitioned_k2<1>(
++					    pool_, dst, seed_, round * (uint64_t)t_ + (uint64_t)tree0,
++					    n, chunk_, bpc_, table, k_, part_scratch_, fill_tree, 256);
++				} else {
++					lpn_fold_trees_partitioned_k2<2>(
++					    pool_, dst, seed_, round * (uint64_t)t_ + (uint64_t)tree0,
++					    n, chunk_, bpc_, table, k_, part_scratch_, fill_tree, 512);
++				}
++				return;
++			}
++		}
+ 		ag::parallel_for(pool_, (int)n, [&, round, table, mask](int lo, int hi) {
+ 			block *words = words_scratch_((size_t)bpc_);
+ 			for (int i = lo; i < hi; ++i) {

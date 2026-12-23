@@ -1,0 +1,6 @@
+attack,param,trial,seed,queries,aborts,reuses,batch_size,offline_mode,key_recovered,wall_time_s,notes
+reenc_shift,1024,0,2024,2362,,,,,True,2.9531,
+reenc_shift,1024,1,2025,2382,,,,,True,2.9349,
+reenc_shift,1024,2,2026,2358,,,,,True,2.9545,
+reenc_shift,1024,3,2027,2338,,,,,True,2.9233,
+reenc_shift,1024,4,2028,2364,,,,,True,2.9575,

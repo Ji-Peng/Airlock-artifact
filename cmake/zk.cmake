@@ -1,0 +1,27 @@
+# Zero-knowledge proof of a Boolean circuit over preprocessing IT-MAC bits.
+if(TARGET conv)
+  function(zk_library name)
+    add_library(${name} STATIC src/zk/zk.c)
+    target_include_directories(${name} PUBLIC src/zk src/conv src/prep)
+    target_link_libraries(${name} PUBLIC conv gc OpenSSL::Crypto)
+    target_compile_options(${name} PRIVATE -Wall -Wextra -Wpedantic -O3 ${CONV_ARCH_FLAGS})
+  endfunction()
+  zk_library(zk)
+  target_link_libraries(tdec_online PUBLIC zk)
+  target_compile_definitions(tdec_online PUBLIC TDEC_HAVE_ZK)
+  if(BUILD_TESTING)
+    zk_library(zk_hooks)
+    target_compile_definitions(zk_hooks PUBLIC ZK_TEST_HOOKS)
+    add_executable(zk_test tests/zk/test_zk.c src/online/rejection.c)
+    target_include_directories(zk_test PRIVATE src/online)
+    target_link_libraries(zk_test PRIVATE zk_hooks Threads::Threads)
+    target_compile_options(zk_test PRIVATE -Wall -Wextra -UNDEBUG)
+    add_test(NAME zk_random COMMAND zk_test)
+  endif()
+endif()
+if(TARGET zk_test AND Python3_FOUND)
+  add_test(NAME zk_rejection_hash
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/zk/run.py
+      $<TARGET_FILE:zk_test> ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_BINARY_DIR}/online_circuits)
+endif()

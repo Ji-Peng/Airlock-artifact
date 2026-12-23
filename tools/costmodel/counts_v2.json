@@ -1,0 +1,41 @@
+{
+  "ML-KEM-512": {
+    "alpha.w_test": 6144,
+    "alpha.G": 37312,
+    "alpha.PRF": 253255,
+    "alpha.CBD": 5120,
+    "alpha.mask_add": 25856,
+    "beta.J": 229056,
+    "beta.tests": 18432,
+    "beta.and_tree": 767,
+    "beta.select": 256,
+    "beta.tag": 6561,
+    "offline.share_add": 89600
+  },
+  "ML-KEM-768": {
+    "alpha.w_test": 6144,
+    "alpha.G": 37312,
+    "alpha.PRF": 247054,
+    "alpha.CBD": 7168,
+    "alpha.mask_add": 34048,
+    "beta.J": 344256,
+    "beta.tests": 24576,
+    "beta.and_tree": 1023,
+    "beta.select": 256,
+    "beta.tag": 6561,
+    "offline.share_add": 116480
+  },
+  "ML-KEM-1024": {
+    "alpha.w_test": 6144,
+    "alpha.G": 37312,
+    "alpha.PRF": 316721,
+    "alpha.CBD": 9216,
+    "alpha.mask_add": 42752,
+    "beta.J": 459456,
+    "beta.tests": 30720,
+    "beta.and_tree": 1279,
+    "beta.select": 256,
+    "beta.tag": 6561,
+    "offline.share_add": 143360
+  }
+}

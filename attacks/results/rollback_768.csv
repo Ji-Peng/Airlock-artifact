@@ -1,0 +1,6 @@
+attack,param,trial,seed,queries,aborts,reuses,batch_size,offline_mode,key_recovered,wall_time_s,notes
+rollback,768,0,1768,6,,3,,,True,0.0028,reuses=3
+rollback,768,1,1769,6,,3,,,True,0.0029,reuses=3
+rollback,768,2,1770,6,,3,,,True,0.0028,reuses=3
+rollback,768,3,1771,6,,3,,,True,0.0028,reuses=3
+rollback,768,4,1772,6,,3,,,True,0.0029,reuses=3

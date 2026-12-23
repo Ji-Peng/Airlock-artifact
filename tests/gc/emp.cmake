@@ -1,0 +1,5 @@
+include(cmake/emp.cmake)
+add_executable(gc_test_emp tests/gc/emp.cpp)
+target_compile_features(gc_test_emp PRIVATE cxx_std_20)
+target_link_libraries(gc_test_emp PRIVATE gc emp-ag::emp-ag)
+add_test(NAME gc_emp COMMAND gc_test_emp)

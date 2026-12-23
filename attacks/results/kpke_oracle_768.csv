@@ -1,0 +1,6 @@
+attack,param,trial,seed,queries,aborts,reuses,batch_size,offline_mode,key_recovered,wall_time_s,notes
+kpke_oracle,768,0,1768,9,,,,,True,0.0330,
+kpke_oracle,768,1,1769,9,,,,,True,0.0225,
+kpke_oracle,768,2,1770,9,,,,,True,0.0214,
+kpke_oracle,768,3,1771,9,,,,,True,0.0215,
+kpke_oracle,768,4,1772,9,,,,,True,0.0208,

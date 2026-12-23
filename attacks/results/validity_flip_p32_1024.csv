@@ -1,0 +1,6 @@
+attack,param,trial,seed,queries,aborts,reuses,batch_size,offline_mode,key_recovered,wall_time_s,notes
+validity_flip,1024,0,2024,76,,,32,emulated,True,0.1408,"P=32,offline=emulated"
+validity_flip,1024,1,2025,76,,,32,emulated,True,0.1573,"P=32,offline=emulated"
+validity_flip,1024,2,2026,76,,,32,emulated,True,0.1446,"P=32,offline=emulated"
+validity_flip,1024,3,2027,75,,,32,emulated,True,0.1500,"P=32,offline=emulated"
+validity_flip,1024,4,2028,76,,,32,emulated,True,0.1543,"P=32,offline=emulated"

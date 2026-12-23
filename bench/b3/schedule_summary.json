@@ -1,0 +1,318 @@
+[
+  {
+    "paramset": 512,
+    "mode": "split",
+    "schedule_file": "b3_split_512.sched.csv",
+    "and_layers": 146,
+    "total_rounds": 148,
+    "total_ands": 582759,
+    "total_xors": 2199894,
+    "total_nots": 232184,
+    "extra_open_bytes_per_party": 2688,
+    "bytes_per_party": 148473,
+    "total_s2s_bytes": 296946,
+    "ns_per_and": 58.789,
+    "local_compute_ms": 34.26,
+    "layer_distribution": {
+      "layers": 146,
+      "nonzero_layers": 146,
+      "total_ands": 582759,
+      "min": 256,
+      "p25": 1750,
+      "median": 3136,
+      "mean": 3991.5,
+      "p75": 5930,
+      "p90": 9600,
+      "p95": 9600,
+      "p99": 9600,
+      "max": 9600
+    },
+    "subcircuits": {
+      "alpha_online": {
+        "and_layers": 100,
+        "total_ands": 327687,
+        "pub_folded_layers": 99,
+        "pub_folded_ands": 327175,
+        "xor_count": 1417754,
+        "layer_distribution": {
+          "layers": 100,
+          "nonzero_layers": 100,
+          "total_ands": 327687,
+          "min": 150,
+          "p25": 512,
+          "median": 1856,
+          "mean": 3276.87,
+          "p75": 5460,
+          "p90": 8000,
+          "p95": 8000,
+          "p99": 8000,
+          "max": 8000
+        },
+        "and_counts_by_region": {
+          "alpha.w_test": 6144,
+          "alpha.G": 37312,
+          "alpha.PRF": 253255,
+          "alpha.CBD": 5120,
+          "alpha.mask_add": 25856
+        }
+      },
+      "beta_j": {
+        "and_layers": 144,
+        "total_ands": 229056,
+        "pub_folded_layers": 144,
+        "pub_folded_ands": 229056,
+        "xor_count": 693120,
+        "layer_distribution": {
+          "layers": 144,
+          "nonzero_layers": 144,
+          "total_ands": 229056,
+          "min": 256,
+          "p25": 1600,
+          "median": 1600,
+          "mean": 1590.67,
+          "p75": 1600,
+          "p90": 1600,
+          "p95": 1600,
+          "p99": 1600,
+          "max": 1600
+        },
+        "and_counts_by_region": {
+          "beta.J": 229056
+        }
+      },
+      "beta_tail": {
+        "and_layers": 24,
+        "total_ands": 26016,
+        "pub_folded_layers": 23,
+        "pub_folded_ands": 24480,
+        "xor_count": 89020,
+        "layer_distribution": {
+          "layers": 24,
+          "nonzero_layers": 24,
+          "total_ands": 26016,
+          "min": 1,
+          "p25": 48,
+          "median": 1536,
+          "mean": 1084.0,
+          "p75": 1536,
+          "p90": 1536,
+          "p95": 3723,
+          "p99": 4374,
+          "max": 4374
+        },
+        "and_counts_by_region": {
+          "beta.tests": 18432,
+          "beta.and_tree": 767,
+          "beta.select": 256,
+          "beta.tag": 6561
+        }
+      }
+    }
+  },
+  {
+    "paramset": 512,
+    "mode": "whole",
+    "schedule_file": "b3_whole_512.sched.csv",
+    "and_layers": 1364,
+    "total_rounds": 1366,
+    "total_ands": 3891627,
+    "total_xors": 10918636,
+    "total_nots": 2203676,
+    "pub_folded_layers": 1363,
+    "pub_folded_ands": 3742379,
+    "bytes_per_party": 973310,
+    "total_s2s_bytes": 1946620,
+    "ns_per_and": 58.789,
+    "local_compute_ms": 228.785,
+    "layer_distribution": {
+      "layers": 1364,
+      "nonzero_layers": 1364,
+      "total_ands": 3891627,
+      "min": 1,
+      "p25": 932,
+      "median": 1757,
+      "mean": 2853.1,
+      "p75": 3339,
+      "p90": 4814,
+      "p95": 8000,
+      "p99": 22080,
+      "max": 149056
+    },
+    "and_counts_by_region": {
+      "kpke_decrypt_s_dot_u": 580890,
+      "kpke_decrypt_inv_ntt": 346522,
+      "kpke_decrypt_sub_v": 8448,
+      "alpha.compress1": 2816,
+      "alpha.G": 37312,
+      "alpha.PRF": 253255,
+      "alpha.CBD": 5120,
+      "kpke_encrypt_y_to_zq": 1024,
+      "kpke_encrypt_ntt_y": 545588,
+      "kpke_encrypt_matvec_dot": 805423,
+      "kpke_encrypt_inv_ntt_uv": 1039566,
+      "kpke_encrypt_add_errors_mu": 17152,
+      "beta.tests": 18432,
+      "beta.and_tree": 767,
+      "beta.J": 229056,
+      "beta.select": 256
+    }
+  },
+  {
+    "paramset": 768,
+    "mode": "split",
+    "schedule_file": "b3_split_768.sched.csv",
+    "and_layers": 218,
+    "total_rounds": 220,
+    "total_ands": 708398,
+    "total_xors": 2597354,
+    "total_nots": 348297,
+    "extra_open_bytes_per_party": 3456,
+    "bytes_per_party": 180638,
+    "total_s2s_bytes": 361276,
+    "ns_per_and": 58.789,
+    "local_compute_ms": 41.646,
+    "layer_distribution": {
+      "layers": 218,
+      "nonzero_layers": 218,
+      "total_ands": 708398,
+      "min": 256,
+      "p25": 1600,
+      "median": 1600,
+      "mean": 3249.53,
+      "p75": 3392,
+      "p90": 8768,
+      "p95": 12800,
+      "p99": 12800,
+      "max": 12800
+    },
+    "subcircuits": {
+      "alpha_online": {
+        "and_layers": 75,
+        "total_ands": 331726,
+        "pub_folded_layers": 74,
+        "pub_folded_ands": 331214,
+        "xor_count": 1449646,
+        "layer_distribution": {
+          "layers": 75,
+          "nonzero_layers": 75,
+          "total_ands": 331726,
+          "min": 512,
+          "p25": 1600,
+          "median": 1856,
+          "mean": 4423.01,
+          "p75": 11200,
+          "p90": 11200,
+          "p95": 11200,
+          "p99": 11200,
+          "max": 11200
+        },
+        "and_counts_by_region": {
+          "alpha.w_test": 6144,
+          "alpha.G": 37312,
+          "alpha.PRF": 247054,
+          "alpha.CBD": 7168,
+          "alpha.mask_add": 34048
+        }
+      },
+      "beta_j": {
+        "and_layers": 216,
+        "total_ands": 344256,
+        "pub_folded_layers": 216,
+        "pub_folded_ands": 344256,
+        "xor_count": 1041280,
+        "layer_distribution": {
+          "layers": 216,
+          "nonzero_layers": 216,
+          "total_ands": 344256,
+          "min": 256,
+          "p25": 1600,
+          "median": 1600,
+          "mean": 1593.78,
+          "p75": 1600,
+          "p90": 1600,
+          "p95": 1600,
+          "p99": 1600,
+          "max": 1600
+        },
+        "and_counts_by_region": {
+          "beta.J": 344256
+        }
+      },
+      "beta_tail": {
+        "and_layers": 24,
+        "total_ands": 32416,
+        "pub_folded_layers": 23,
+        "pub_folded_ands": 30368,
+        "xor_count": 106428,
+        "layer_distribution": {
+          "layers": 24,
+          "nonzero_layers": 24,
+          "total_ands": 32416,
+          "min": 1,
+          "p25": 64,
+          "median": 2048,
+          "mean": 1350.67,
+          "p75": 2048,
+          "p90": 2048,
+          "p95": 4235,
+          "p99": 4374,
+          "max": 4374
+        },
+        "and_counts_by_region": {
+          "beta.tests": 24576,
+          "beta.and_tree": 1023,
+          "beta.select": 256,
+          "beta.tag": 6561
+        }
+      }
+    }
+  },
+  {
+    "paramset": 768,
+    "mode": "whole",
+    "schedule_file": "b3_whole_768.sched.csv",
+    "and_layers": 1367,
+    "total_rounds": 1369,
+    "total_ands": 5755816,
+    "total_xors": 15921912,
+    "total_nots": 3449754,
+    "pub_folded_layers": 1366,
+    "pub_folded_ands": 5532328,
+    "bytes_per_party": 1439366,
+    "total_s2s_bytes": 2878732,
+    "ns_per_and": 58.789,
+    "local_compute_ms": 338.379,
+    "layer_distribution": {
+      "layers": 1367,
+      "nonzero_layers": 1367,
+      "total_ands": 5755816,
+      "min": 1,
+      "p25": 1153,
+      "median": 2626,
+      "mean": 4210.55,
+      "p75": 4281,
+      "p90": 6645,
+      "p95": 11200,
+      "p99": 43269,
+      "max": 222784
+    },
+    "and_counts_by_region": {
+      "kpke_decrypt_s_dot_u": 875815,
+      "kpke_decrypt_inv_ntt": 346522,
+      "kpke_decrypt_sub_v": 8448,
+      "alpha.compress1": 2816,
+      "alpha.G": 37312,
+      "alpha.PRF": 247054,
+      "alpha.CBD": 7168,
+      "kpke_encrypt_y_to_zq": 1536,
+      "kpke_encrypt_ntt_y": 818382,
+      "kpke_encrypt_matvec_dot": 1633060,
+      "kpke_encrypt_inv_ntt_uv": 1386088,
+      "kpke_encrypt_add_errors_mu": 21504,
+      "beta.tests": 24576,
+      "beta.and_tree": 1023,
+      "beta.J": 344256,
+      "beta.select": 256
+    }
+  }
+]

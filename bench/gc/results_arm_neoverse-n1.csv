@@ -1,0 +1,9 @@
+workload,batch,ands,backend,garble_ns_per_and,evaluate_ns_per_and,garble_tsc_per_and,evaluate_tsc_per_and,public_setup_ns_per_and
+and,1600,1600,ref,839.925,422.525,0.000,0.000,28.375
+and,27200,27200,ref,835.468,420.685,0.000,0.000,25.829
+keccak,1,38400,ref,843.332,429.920,0.000,0.000,25.765
+keccak,17,652800,ref,847.184,432.556,0.000,0.000,26.113
+and,1600,1600,neon-aes,28.935,20.977,0.000,0.000,25.800
+and,27200,27200,neon-aes,29.118,21.168,0.000,0.000,25.899
+keccak,1,38400,neon-aes,33.221,26.054,0.000,0.000,25.767
+keccak,17,652800,neon-aes,35.330,28.294,0.000,0.000,26.091

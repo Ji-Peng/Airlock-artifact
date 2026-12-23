@@ -1,0 +1,16 @@
+scheme,op,backend,cycle_source,iters,cycles_q1,cycles_median,cycles_q3,ns_q1,ns_median,ns_q3
+ML-KEM-512,lat_w_share_p0,portable-c,rdtsc,1000,11545.0,11710.0,12090.0,3232.0,3278.5,3385.0
+ML-KEM-512,lat_w_share_p1,portable-c,rdtsc,1000,11364.0,11432.0,11498.0,3182.0,3201.0,3219.5
+ML-KEM-512,lat_reenc_L,portable-c,rdtsc,1000,20057.0,20189.0,20495.0,5596.0,5633.0,5718.0
+ML-KEM-512,lat_reenc_key_init,portable-c,rdtsc,1000,18134.0,18255.0,18407.0,5061.0,5095.0,5137.5
+ML-KEM-512,lat_bounds_all_shifted,portable-c,rdtsc,1000,11962.0,11986.0,12016.0,3347.0,3354.0,3363.0
+ML-KEM-768,lat_w_share_p0,portable-c,rdtsc,1000,14274.0,14344.0,14430.0,3990.0,4009.0,4033.0
+ML-KEM-768,lat_w_share_p1,portable-c,rdtsc,1000,14190.0,14264.0,14359.0,3967.0,3987.5,4013.0
+ML-KEM-768,lat_reenc_L,portable-c,rdtsc,1000,28010.0,28108.0,28226.0,7805.0,7833.0,7865.0
+ML-KEM-768,lat_reenc_key_init,portable-c,rdtsc,1000,37092.0,37543.0,38162.0,10327.0,10452.5,10625.0
+ML-KEM-768,lat_bounds_all_shifted,portable-c,rdtsc,1000,16284.0,16604.0,16849.0,4548.0,4637.0,4706.0
+ML-KEM-1024,lat_w_share_p0,portable-c,rdtsc,1000,17838.0,17917.0,18004.0,4979.5,5001.0,5026.0
+ML-KEM-1024,lat_w_share_p1,portable-c,rdtsc,1000,17432.0,17555.0,17748.0,4867.0,4901.5,4955.0
+ML-KEM-1024,lat_reenc_L,portable-c,rdtsc,1000,36610.0,36723.0,36871.0,10194.0,10225.0,10267.0
+ML-KEM-1024,lat_reenc_key_init,portable-c,rdtsc,1000,66229.0,66554.0,66921.0,18421.0,18512.0,18614.0
+ML-KEM-1024,lat_bounds_all_shifted,portable-c,rdtsc,1000,19988.0,20056.0,20184.0,5577.0,5595.5,5631.5

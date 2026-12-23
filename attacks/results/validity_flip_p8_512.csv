@@ -1,0 +1,6 @@
+attack,param,trial,seed,queries,aborts,reuses,batch_size,offline_mode,key_recovered,wall_time_s,notes
+validity_flip,512,0,1512,167,,,8,bruteforce,True,0.1670,"P=8,offline=bruteforce"
+validity_flip,512,1,1513,166,,,8,bruteforce,True,0.1661,"P=8,offline=bruteforce"
+validity_flip,512,2,1514,163,,,8,bruteforce,True,0.1590,"P=8,offline=bruteforce"
+validity_flip,512,3,1515,167,,,8,bruteforce,True,0.1665,"P=8,offline=bruteforce"
+validity_flip,512,4,1516,162,,,8,bruteforce,True,0.1560,"P=8,offline=bruteforce"

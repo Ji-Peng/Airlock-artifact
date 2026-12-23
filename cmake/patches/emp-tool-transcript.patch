@@ -1,0 +1,163 @@
+diff --git a/emp-tool/runtime/crypto/aes256_ctr.hpp b/emp-tool/runtime/crypto/aes256_ctr.hpp
+new file mode 100644
+index 0000000..17e1b9f
+--- /dev/null
++++ b/emp-tool/runtime/crypto/aes256_ctr.hpp
+@@ -0,0 +1,107 @@
++#ifndef EMP_AES256_CTR_HPP
++#define EMP_AES256_CTR_HPP
++
++#include "emp-tool/runtime/core/block.h"
++#include <array>
++#include <cstring>
++#include <limits>
++#if !defined(__x86_64__) || defined(EMP_AES256_PORTABLE)
++#include <openssl/evp.h>
++#endif
++
++namespace emp {
++
++// AES-256 with a 128-bit block, distinct from Rijndael with a 256-bit block.
++// The key is used directly, without compression. Counter blocks encode
++// LE64(counter) || LE64(domain), with disjoint domains for separate vectors.
++class AES256CTR {
++public:
++#if defined(__x86_64__) && !defined(EMP_AES256_PORTABLE)
++    __attribute__((target("aes,sse2")))
++    explicit AES256CTR(const unsigned char key[32]) {
++        rk_[0] = _mm_loadu_si128(reinterpret_cast<const block *>(key));
++        rk_[1] = _mm_loadu_si128(reinterpret_cast<const block *>(key + 16));
++        pair_<1>(2); pair_<2>(4); pair_<4>(6); pair_<8>(8);
++        pair_<16>(10); pair_<32>(12);
++        rk_[14] = step_(rk_[12], _mm_shuffle_epi32(
++            _mm_aeskeygenassist_si128(rk_[13], 64), 0xff));
++    }
++
++    __attribute__((target("aes,sse2")))
++    void encrypt_blocks(block *out, int64_t n) const {
++        for (int64_t i = 0; i < n; i += 8) {
++            const int count = static_cast<int>(n - i < 8 ? n - i : 8);
++            block x[8];
++            for (int j = 0; j < count; ++j) x[j] = out[i + j] ^ rk_[0];
++            for (int r = 1; r < 14; ++r)
++                for (int j = 0; j < count; ++j)
++                    x[j] = _mm_aesenc_si128(x[j], rk_[r]);
++            for (int j = 0; j < count; ++j)
++                out[i + j] = _mm_aesenclast_si128(x[j], rk_[14]);
++        }
++    }
++#else
++    // OpenSSL supplies the portable AES-256 backend, including arm64 builds.
++    explicit AES256CTR(const unsigned char key[32]) {
++        std::memcpy(key_.data(), key, key_.size());
++    }
++    void encrypt_blocks(block *out, int64_t n) const {
++        EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
++        expecting(ctx != nullptr, "AES256CTR: context allocation failed");
++        expecting(EVP_EncryptInit_ex(ctx, EVP_aes_256_ecb(), nullptr,
++                                    key_.data(), nullptr) == 1 &&
++                  EVP_CIPHER_CTX_set_padding(ctx, 0) == 1,
++                  "AES256CTR: key setup failed");
++        for (int64_t i = 0; i < n;) {
++            const int count = static_cast<int>(n - i < 4096 ? n - i : 4096);
++            int written = 0;
++            auto *bytes = reinterpret_cast<unsigned char *>(out + i);
++            expecting(EVP_EncryptUpdate(ctx, bytes, &written, bytes,
++                                       count * sizeof(block)) == 1 &&
++                      written == count * static_cast<int>(sizeof(block)),
++                      "AES256CTR: block encryption failed");
++            i += count;
++        }
++        unsigned char tail[16];
++        int written = 0;
++        expecting(EVP_EncryptFinal_ex(ctx, tail, &written) == 1 && written == 0,
++                  "AES256CTR: unexpected padding");
++        EVP_CIPHER_CTX_free(ctx);
++    }
++#endif
++
++    void fill(block *out, int64_t n, uint64_t domain) const {
++        expecting(n >= 0 && n <= std::numeric_limits<int64_t>::max() /
++                                      static_cast<int64_t>(sizeof(block)),
++                  "AES256CTR: invalid coefficient count");
++        for (int64_t i = 0; i < n; ++i)
++            out[i] = makeBlock(domain, static_cast<uint64_t>(i));
++        encrypt_blocks(out, n);
++    }
++
++private:
++#if defined(__x86_64__) && !defined(EMP_AES256_PORTABLE)
++    block rk_[15];
++    __attribute__((target("aes,sse2")))
++    static block step_(block x, block assist) {
++        block shifted = _mm_slli_si128(x, 4);
++        x = x ^ shifted;
++        shifted = _mm_slli_si128(shifted, 4); x = x ^ shifted;
++        shifted = _mm_slli_si128(shifted, 4); x = x ^ shifted;
++        return x ^ assist;
++    }
++    template<int Rcon>
++    __attribute__((target("aes,sse2")))
++    void pair_(int i) {
++        rk_[i] = step_(rk_[i - 2], _mm_shuffle_epi32(
++            _mm_aeskeygenassist_si128(rk_[i - 1], Rcon), 0xff));
++        rk_[i + 1] = step_(rk_[i - 1], _mm_shuffle_epi32(
++            _mm_aeskeygenassist_si128(rk_[i], 0), 0xaa));
++    }
++#else
++    std::array<unsigned char, 32> key_;
++#endif
++};
++
++} // namespace emp
++#endif
+diff --git a/emp-tool/runtime/io/io_channel.h b/emp-tool/runtime/io/io_channel.h
+index 16c3644..7548240 100644
+--- a/emp-tool/runtime/io/io_channel.h
++++ b/emp-tool/runtime/io/io_channel.h
+@@ -1,5 +1,6 @@
+ #ifndef EMP_IO_CHANNEL_H__
+ #define EMP_IO_CHANNEL_H__
++#include <array>
+ #include "emp-tool/runtime/core/block.h"
+ #include "emp-tool/runtime/core/utils.h"
+ #include "emp-tool/runtime/crypto/hash.h"
+@@ -197,23 +198,25 @@ public:
+ 		return snapshot_block_(fs_->recv);
+ 	}
+ 
+-	// Snapshot the running transcripts as one block (first 16 B of a
+-	// 32-B Hash digest). Does not reset — call repeatedly across protocol
+-	// stages to derive sub-challenges. Asserts FS is on.
+-	//
+-	// Output: H(d_AB ‖ d_BA)[0..16). Send-first side concatenates
+-	// my_send first, the other side concatenates my_recv first.
+-	block get_digest() {
+-		if (fs_owner_ != nullptr) return fs_owner_->get_digest();
+-		expecting(fs_enabled(), "IOChannel::get_digest: enable_fs first");
+-		constexpr int N = Hash::DIGEST_SIZE;   // 32
++	// Full snapshot H(d_AB || d_BA), in the same direction order as
++	// get_digest(). Neither running transcript is reset.
++	std::array<unsigned char, Hash::DIGEST_SIZE> get_digest_full() {
++		if (fs_owner_ != nullptr) return fs_owner_->get_digest_full();
++		expecting(fs_enabled(), "IOChannel::get_digest_full: enable_fs first");
++		constexpr int N = Hash::DIGEST_SIZE;
+ 		char buf[2 * N];
+ 		fs_->send.digest(buf + (fs_send_first_ ? 0 : N), /*reset_after=*/false);
+ 		fs_->recv.digest(buf + (fs_send_first_ ? N : 0), /*reset_after=*/false);
+-		alignas(block) char out_buf[N];
+-		Hash::hash_once(out_buf, buf, sizeof(buf));
++		std::array<unsigned char, N> out;
++		Hash::hash_once(out.data(), buf, sizeof(buf));
++		return out;
++	}
++
++	// Compatibility snapshot for callers that require one block.
++	block get_digest() {
++		const auto digest = get_digest_full();
+ 		block out;
+-		std::memcpy(&out, out_buf, sizeof(block));
++		std::memcpy(&out, digest.data(), sizeof(block));
+ 		return out;
+ 	}
+ 

@@ -1,0 +1,16 @@
+scheme,op,backend,cycle_source,iters,cycles_q1,cycles_median,cycles_q3,ns_q1,ns_median,ns_q3
+ML-KEM-512,lat_w_share_p0,x86_64-avx2,rdtsc,1000,954.0,960.0,970.0,290.0,292.0,294.0
+ML-KEM-512,lat_w_share_p1,x86_64-avx2,rdtsc,1000,910.0,914.0,920.0,278.0,279.0,281.0
+ML-KEM-512,lat_reenc_L,x86_64-avx2,rdtsc,1000,1872.0,1884.0,1911.0,545.0,549.0,556.0
+ML-KEM-512,lat_reenc_key_init,x86_64-avx2,rdtsc,1000,5470.0,5491.0,5532.0,1544.0,1550.0,1561.0
+ML-KEM-512,lat_bounds_all_shifted,x86_64-avx2,rdtsc,1000,12200.0,12224.0,12250.0,3414.0,3421.0,3428.0
+ML-KEM-768,lat_w_share_p0,x86_64-avx2,rdtsc,1000,1212.0,1228.0,1244.0,361.0,366.0,370.0
+ML-KEM-768,lat_w_share_p1,x86_64-avx2,rdtsc,1000,1154.0,1164.0,1173.0,345.0,348.0,350.0
+ML-KEM-768,lat_reenc_L,x86_64-avx2,rdtsc,1000,2696.0,2724.0,2758.0,774.0,781.0,791.0
+ML-KEM-768,lat_reenc_key_init,x86_64-avx2,rdtsc,1000,13819.0,13972.0,14088.0,3863.0,3906.0,3938.0
+ML-KEM-768,lat_bounds_all_shifted,x86_64-avx2,rdtsc,1000,15752.0,15784.0,15848.0,4400.0,4409.0,4427.0
+ML-KEM-1024,lat_w_share_p0,x86_64-avx2,rdtsc,1000,1524.0,1532.0,1540.0,448.0,450.0,453.0
+ML-KEM-1024,lat_w_share_p1,x86_64-avx2,rdtsc,1000,1484.0,1494.0,1502.0,437.0,439.0,442.0
+ML-KEM-1024,lat_reenc_L,x86_64-avx2,rdtsc,1000,3676.0,3694.0,3714.0,1046.0,1051.0,1056.0
+ML-KEM-1024,lat_reenc_key_init,x86_64-avx2,rdtsc,1000,21380.0,21424.0,21483.0,5963.0,5975.0,5991.5
+ML-KEM-1024,lat_bounds_all_shifted,x86_64-avx2,rdtsc,1000,20304.0,20631.0,20738.0,5665.0,5755.5,5785.0

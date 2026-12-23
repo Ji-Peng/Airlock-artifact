@@ -1,0 +1,6 @@
+attack,param,trial,seed,queries,aborts,reuses,batch_size,offline_mode,key_recovered,wall_time_s,notes
+split_binding,768,0,1768,1792,1792,,,,True,0.7536,aborts=1792
+split_binding,768,1,1769,1783,1783,,,,True,0.7957,aborts=1783
+split_binding,768,2,1770,1747,1747,,,,True,0.7420,aborts=1747
+split_binding,768,3,1771,1788,1788,,,,True,0.7743,aborts=1788
+split_binding,768,4,1772,1760,1760,,,,True,0.7888,aborts=1760

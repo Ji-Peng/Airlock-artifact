@@ -1,0 +1,189 @@
+{
+  "version": "0.1",
+  "reference_cpu_model": "11th Gen Intel(R) Core(TM) i7-11700K @ 3.60GHz",
+  "tolerance_classes": {
+    "E": {
+      "description": "Exact deterministic outputs (flights, bytes, AND counts, cost model)",
+      "full_rel": 0.0,
+      "quick_rel": 0.0,
+      "abs_eps": 1e-6
+    },
+    "D": {
+      "description": "Seeded deterministic outputs",
+      "full_rel": 0.0,
+      "quick_rel": 0.0,
+      "abs_eps": 1e-6
+    },
+    "R": {
+      "description": "Random/statistical metrics",
+      "full_rel": 0.10,
+      "quick_rel": 0.25
+    },
+    "P": {
+      "description": "Propagation-bound emulated WAN latencies (RTT >= 35 ms)",
+      "full_rel": 0.05,
+      "quick_rel": 0.10
+    },
+    "C": {
+      "description": "Compute-bound latencies (RTT < 35 ms), CPU time, kernels",
+      "same_cpu_rel": 0.15,
+      "other_cpu_rel": 0.30
+    },
+    "W": {
+      "description": "Real-WAN cloud measurements (external two-host runs)",
+      "full_rel": 0.15,
+      "quick_rel": null
+    },
+    "B": {
+      "description": "Randomized-challenge byte counts (conversion proof and totals containing it)",
+      "full_rel": 0.01,
+      "quick_rel": 0.01
+    },
+    "L": {
+      "description": "Loose multi-process preprocessing wall-clock time and peak RSS",
+      "same_cpu_rel": 0.75,
+      "other_cpu_rel": 1.50
+    }
+  },
+  "datasets": {
+    "costs": {
+      "csv": "costs.csv",
+      "keys": ["paramset", "mode"],
+      "columns": {
+        "flights": "E",
+        "alpha_ands": "E",
+        "beta_ands": "E",
+        "beta_j_ands": "E",
+        "offline_share_add_ands": "E",
+        "total_ands": "E",
+        "per_gate_checked_ands": "E",
+        "offline_mb": "E",
+        "online_s2s_bytes": "E",
+        "online_kb": "E",
+        "latency_rtt35_ms": "E",
+        "gmw_latency_rtt35_ms": "E"
+      }
+    },
+    "online": {
+      "csv": "online.csv",
+      "keys": ["paramset", "rtt_ms", "bw_mbps"],
+      "columns": {
+        "flights": "E",
+        "f1_bytes": "E",
+        "f2_bytes": "E",
+        "f2a_bytes": "E",
+        "f2b_bytes": "E",
+        "f3_bytes": "E",
+        "f3_clear_bytes": "E",
+        "f3_sealed_bytes": "E",
+        "s2s_total_bytes": "E",
+        "f0_to_p0_bytes": "E",
+        "f0_to_p1_bytes": "E",
+        "p1_to_r_bytes": "E",
+        "p0_to_r_bytes": "E",
+        "median_ms": "P_OR_C",
+        "p95_ms": "P_ONLY"
+      }
+    },
+    "b4_schedule": {
+      "csv": "b4_schedule.csv",
+      "keys": ["paramset", "rtt_ms", "bw_mbps"],
+      "columns": {
+        "rounds": "E",
+        "bytes_per_party": "E",
+        "total_s2s_bytes": "E",
+        "median_ms": "P_OR_C",
+        "p95_ms": "P_ONLY"
+      }
+    },
+    "kernels": {
+      "csv": "kernels.csv",
+      "keys": ["workload", "batch", "backend", "mode"],
+      "columns": {
+        "ands": "E",
+        "payload_bytes": "E",
+        "payload_bytes_per_and": "E",
+        "garble_ns_per_and": "C",
+        "evaluate_ns_per_and": "C"
+      }
+    },
+    "emp_ag_whole": {
+      "csv": "emp_ag_whole.csv",
+      "keys": ["paramset", "ssp", "and_prep", "phase"],
+      "columns": {
+        "and_gates": "E",
+        "p1_sent_bytes": "E",
+        "p2_sent_bytes": "E",
+        "total_bytes": "E",
+        "wall_s_median": "C"
+      }
+    },
+    "real": {
+      "csv": "real.csv",
+      "keys": ["paramset", "B", "prep_batch"],
+      "columns": {
+        "banks": "E",
+        "bank_width": "E",
+        "combine": "E",
+        "prep_bytes": "E",
+        "prep_setup_bytes": "E",
+        "prep_triples_bytes": "E",
+        "commit_bytes": "E",
+        "conv_bytes": "B",
+        "add_bytes": "E",
+        "garble_bytes": "E",
+        "open_bytes": "E",
+        "bind_bytes": "E",
+        "offline_p0_sent_bytes": "B",
+        "offline_p1_sent_bytes": "B",
+        "offline_bytes_per_slot": "B",
+        "table_p0_bytes": "E",
+        "table_p1_bytes": "E",
+        "online_s2s_bytes": "E",
+        "offline_seconds": "L",
+        "peak_rss_p0_kb": "L",
+        "peak_rss_p1_kb": "L",
+        "rss_prep_p0_kb": "L",
+        "rss_prep_p1_kb": "L"
+      }
+    }
+  },
+  "elements": [
+    {
+      "id": "tab:costs",
+      "kind": "table",
+      "title": "Protocol Gate Counts and Communication Costs per Parameter Set",
+      "inputs": ["costs.csv"]
+    },
+    {
+      "id": "tab:online",
+      "kind": "table",
+      "title": "Online Latency and Flight Bytes over Emulated WAN (1 Gbit/s)",
+      "inputs": ["online.csv"]
+    },
+    {
+      "id": "fig:rtt-latency",
+      "kind": "figure",
+      "title": "Online Decapsulation Latency vs. Server-to-Server RTT (1 Gbit/s)",
+      "inputs": ["online.csv", "b4_schedule.csv"]
+    },
+    {
+      "id": "tab:kernels",
+      "kind": "table",
+      "title": "Single-Thread Authenticated Garbling Kernel Throughput (rho = 64)",
+      "inputs": ["kernels.csv"]
+    },
+    {
+      "id": "tab:whole",
+      "kind": "table",
+      "title": "Monolithic Whole-Decapsulation Garbled Circuit Reference",
+      "inputs": ["emp_ag_whole.csv"]
+    },
+    {
+      "id": "tab:real",
+      "kind": "table",
+      "title": "Offline Cost and Memory per Instance Size",
+      "inputs": ["real.csv"]
+    }
+  ]
+}

@@ -1,0 +1,1097 @@
+diff --git a/emp-ot/common/mp_gadget.h b/emp-ot/common/mp_gadget.h
+index db7b1ea..bd9c4a4 100644
+--- a/emp-ot/common/mp_gadget.h
++++ b/emp-ot/common/mp_gadget.h
+@@ -36,7 +36,7 @@
+ //                                                   F be used as received
+ //   static AuthValue auth_from_block(block leaf)  — leaf wrap (an sVOLE
+ //                                                   leaf arrives hashed)
+-//   static void expand_chi(block, F*, int64_t)    — FS chi
++//   static void expand_chi(ChiSeed, F*, int64_t)    — FS chi
+ //   static void accumulate_VW(F&, const F*, const AuthValue*, int64_t)
+ //                                                 — VW[i] = Σ chi·mac
+ //   struct MacSum { void add(F); F value(); }     — sVOLE only: Σ mac over a
+@@ -58,9 +58,8 @@ static_assert(Hash::DIGEST_SIZE == 2 * (int)sizeof(block),
+               "MultiPointGadget assumes a 2-block (32-byte) digest");
+ 
+ enum class ChiFoldFlavor {
+-  F2kPacked,   // sender ships bool[128] x_prime + 2-block digest;
+-               // receiver derives x_prime from XOR(chi_alpha) and the
+-               // chi-check region LSBs. Used by Ferret MPCOT.
++  F2kPacked,   // receiver ships two 128-bit x_prime values per tree;
++               // sender replies with a digest of the ordered check values.
+   FTyped,      // receiver ships F x_star = Σ chi_α·val + triple.val,
+                // then an equality test: the sender commits to its
+                // check value, the receiver reveals its own, and the
+@@ -68,9 +67,33 @@ enum class ChiFoldFlavor {
+                // (F_2k + F_p).
+ };
+ 
++// Ferret uses full transcript coins. Preserve the typed sVOLE derivation.
++template <typename AuthValue>
++inline auto mp_challenge(IOChannel *io, block sid) {
++  if constexpr (AuthValue::kChiFoldFlavor == ChiFoldFlavor::F2kPacked)
++    return fs_challenge(io, sid);
++  else
++    return RO("emp-ot:fs-challenge", sid).absorb(io->get_digest()).squeeze_block();
++}
++template <typename AuthValue>
++using MpChallenge = decltype(mp_challenge<AuthValue>(nullptr, zero_block));
++
++template <typename AuthValue>
++inline constexpr int mp_check_count =
++    AuthValue::kChiFoldFlavor == ChiFoldFlavor::F2kPacked ? kFerretCheckRepetitions : 1;
++
++template <typename AuthValue>
++inline void mp_expand_chi(const MpChallenge<AuthValue> &seed,
++                          typename AuthValue::F *chi, int64_t n, int b) {
++  if constexpr (AuthValue::kChiFoldFlavor == ChiFoldFlavor::F2kPacked)
++    AuthValue::expand_chi(seed, chi, n, b);
++  else
++    AuthValue::expand_chi(seed, chi, n);
++}
++
+ // Domain separators for the round-final consistency-check commitments,
+ // at file scope so the sender and receiver hash byte-identical inputs.
+-inline constexpr char kDomCheckPacked[] = "emp-ot:mpcot:check-f2kpacked";
++inline constexpr char kDomCheckPacked[] = "emp-ot:mpcot:check-f2kpacked-2";
+ inline constexpr char kDomCheckTyped[]  = "emp-ot:mpcot:check-ftyped";
+ inline constexpr char kDomLeafHash[]    = "emp-ot:mpcot:leaf-hash";
+ 
+@@ -179,7 +202,7 @@ public:
+   }
+ 
+   void run_begin() {
+-    if (is_malicious) consist_check_VW.assign(tree_n, AuthValue::f_zero());
++    if (is_malicious) consist_check_VW.assign(tree_n * mp_check_count<AuthValue>, AuthValue::f_zero());
+     if constexpr (AuthValue::kHasSecretSum)
+       leaf_hash.setS(leaf_hash_start(sid_, rounds_begun));
+     ++rounds_begun;
+@@ -231,10 +254,12 @@ public:
+     io->flush();
+ 
+     if (is_malicious) {
+-      block chi_seed = fs_challenge(io, sid_);
+-      AuthValue::expand_chi(chi_seed, chi.data(), leave_n);
+-      AuthValue::accumulate_VW(consist_check_VW[tree_idx], chi.data(),
+-                               leaves_i, leave_n);
++      auto chi_seed = mp_challenge<AuthValue>(io, sid_);
++      for (int b = 0; b < mp_check_count<AuthValue>; ++b) {
++        mp_expand_chi<AuthValue>(chi_seed, chi.data(), leave_n, b);
++        AuthValue::accumulate_VW(consist_check_VW[tree_idx * mp_check_count<AuthValue> + b],
++                                 chi.data(), leaves_i, leave_n);
++      }
+     }
+   }
+ 
+@@ -245,7 +270,7 @@ public:
+   // the caller supplies reproducible cGGM root seeds so
+   // produce_tree() can re-derive a tree's leaves with no I/O. In
+   // malicious mode it also folds each tree's chi contribution into
+-  // consist_check_VW here, which fold_round_check reads.
++  // consist_check_VW here, which run_end_packed reads.
+   //
+   // The expensive cGGM expand and VW inner-product run on `pool` a batch
+   // at a time; the socket sends and the per-tree get_digest() chi snapshot
+@@ -274,7 +299,7 @@ public:
+     c_scratch_.resize(tree_n * tree_depth);
+     leaves_scratch_.resize((int64_t)batch * leave_n);
+     K0_scratch_.resize((int64_t)batch * tree_depth);
+-    std::vector<block> chi_seeds(batch);
++    std::vector<MpChallenge<AuthValue>> chi_seeds(batch);
+     if (is_malicious) chi_scratch_.resize((int64_t)batch * leave_n);
+     int64_t last_flush = 0;
+ 
+@@ -296,7 +321,7 @@ public:
+       for (int s = 0; s < B; ++s) {
+         const int64_t i = b0 + s;
+         io->send_block(c_scratch_.data() + i * tree_depth, tree_depth);
+-        if (is_malicious) chi_seeds[s] = fs_challenge(io, sid_);
++        if (is_malicious) chi_seeds[s] = mp_challenge<AuthValue>(io, sid_);
+       }
+       // In malicious mode the receiver must evaluate these trees for its chi
+       // fold. Flush coarse waves so that work overlaps our VW fold instead of
+@@ -316,9 +341,11 @@ public:
+           const int64_t i = b0 + s;
+           block *lv = leaves_scratch_.data() + (int64_t)s * leave_n;
+           F *chi = chi_scratch_.data() + (int64_t)s * leave_n;
+-          AuthValue::expand_chi(chi_seeds[s], chi, leave_n);
+-          AuthValue::accumulate_VW(consist_check_VW[i], chi,
+-                                   reinterpret_cast<AuthValue *>(lv), leave_n);
++          for (int b = 0; b < mp_check_count<AuthValue>; ++b) {
++            mp_expand_chi<AuthValue>(chi_seeds[s], chi, leave_n, b);
++            AuthValue::accumulate_VW(consist_check_VW[i * mp_check_count<AuthValue> + b],
++                                     chi, reinterpret_cast<AuthValue *>(lv), leave_n);
++          }
+         });
+     }
+     // Semi-honest preparation only stores corrections on the receiver, so a
+@@ -341,65 +368,34 @@ public:
+         tree_keys_.key(round, (uint64_t)tree_idx));
+   }
+ 
+-  // F2kPacked round-final check. XORs Δ into `pre_cot_data[i]` for each i
+-  // set in x_prime, so the packed check COTs match the receiver's adjusted
+-  // choice bits. The caller's buffer: those check slots are not read again.
+-  void run_end_packed(block *pre_cot_data) {
++  // Two independently masked values per tree, ordered (tree, repetition).
++  // Entry j uses its own 128-COT mask at pre_cot_data + 128*j.
++  void run_end_packed(const block *pre_cot_data) {
+     static_assert(AuthValue::kChiFoldFlavor == ChiFoldFlavor::F2kPacked,
+                   "run_end_packed: AuthValue is not F2kPacked");
+     if (!is_malicious) return;
+-    block r1, r2;
+-    vector_self_xor(&r1, consist_check_VW.data(), tree_n);
+-    bool x_prime[kConsistCheckCotNum];
+-    io->recv_bool(x_prime, kConsistCheckCotNum);
+-    for (int i = 0; i < kConsistCheckCotNum; ++i)
+-      if (x_prime[i])
+-        pre_cot_data[i] = pre_cot_data[i] ^ cggm_delta;
+-    pack.packing(&r2, pre_cot_data);
+-    r1 = r1 ^ r2;
+-    block dig[2];
+-    RO(kDomCheckPacked, sid_).absorb(r1).squeeze_digest(dig);
+-    io->send_data(dig, 2 * sizeof(block));
+-    io->flush();
+-  }
+-
+-  // ---- Batched F2kPacked check (SilentFerret multi-round prepay) --------
+-  // Ferret's per-round run_end_packed IS the paper's Appendix-C batched check
+-  // over the round's t trees (eprint 2020/924). These two methods extend it to
+-  // ONE check over a whole K-round prepay (m = K*t executions): fold each round's
+-  // VW into a running accumulator with NO I/O, then run a single round-trip with
+-  // ONE mask. The check is a pure XOR-linear combination, so only the running
+-  // F(2^128) scalar is retained — never the per-tree/per-leaf values.
+-  //
+-  // fold_round_check: XOR this round's chi-fold (sum over the round's trees,
+-  // already in consist_check_VW from prepare_all) into the batch accumulator.
+-  void fold_round_check(block &acc_vw) {
+-    if (!is_malicious) return;
+-    block r;
+-    vector_self_xor(&r, consist_check_VW.data(), tree_n);
+-    acc_vw = acc_vw ^ r;
+-  }
+-
+-  // Single round-trip over the whole batch. `mask128` = the batch's 128 consist-
+-  // check COTs (the paper's one-time kappa-COT mask; the sender's keys). `acc_vw`
+-  // = running XOR of every round's VW. The Δ-XOR is applied to a local copy, so
+-  // the caller's mask buffer stays pristine. For K=1 this is byte-identical to
+-  // run_end_packed (one VW, one digest) — the no-arg SilentFerret path is then a
+-  // wire-equivalent drop-in for Ferret.
+-  void finalize_batched_packed_sender(block acc_vw, const block *mask128) {
+-    if (!is_malicious) return;
+-    bool x_prime[kConsistCheckCotNum];
+-    io->recv_bool(x_prime, kConsistCheckCotNum);
+-    block consist[kConsistCheckCotNum];
+-    for (int i = 0; i < kConsistCheckCotNum; ++i)
+-      consist[i] = x_prime[i] ? (mask128[i] ^ cggm_delta) : mask128[i];
+-    block Y;
+-    pack.packing(&Y, consist);
+-    block r1 = acc_vw ^ Y;
++    const int64_t count = tree_n * kFerretCheckRepetitions;
++    std::vector<block> values(count);
++    for (int64_t j = 0; j < count; ++j) {
++      bool x_prime[kConsistCheckCotNum];
++      io->recv_bool(x_prime, kConsistCheckCotNum);
++      block mask[kConsistCheckCotNum];
++      for (int i = 0; i < kConsistCheckCotNum; ++i)
++        mask[i] = pre_cot_data[j * kConsistCheckCotNum + i] ^
++                  (x_prime[i] ? cggm_delta : zero_block);
++      block packed;
++      pack.packing(&packed, mask);
++      values[j] = consist_check_VW[j] ^ packed;
++    }
+     block dig[2];
+-    RO(kDomCheckPacked, sid_).absorb(r1).squeeze_digest(dig);
+-    io->send_data(dig, 2 * sizeof(block));
++    RO(kDomCheckPacked, sid_).absorb(current_round())
++        .absorb(values.data(), count * sizeof(block)).squeeze_digest(dig);
++    io->send_block(dig, 2);
+     io->flush();
++    // Wait until the honest receiver has compared the digest before reuse.
++    uint8_t accepted;
++    io->recv_data(&accepted, 1);
++    expecting(accepted == 1, "MultiPointGadget consistency check rejected");
+   }
+ 
+   // FTyped round-final check (sender). `triple_t` is the carry-over
+@@ -499,8 +495,8 @@ public:
+ 
+   void run_begin() {
+     if (is_malicious) {
+-      consist_check_chi_alpha.assign(tree_n, AuthValue::f_zero());
+-      consist_check_VW.assign(tree_n, AuthValue::f_zero());
++      consist_check_chi_alpha.assign(tree_n * mp_check_count<AuthValue>, AuthValue::f_zero());
++      consist_check_VW.assign(tree_n * mp_check_count<AuthValue>, AuthValue::f_zero());
+     }
+     if constexpr (AuthValue::kHasSecretSum)
+       leaf_hash.setS(leaf_hash_start(sid_, rounds_begun));
+@@ -574,11 +570,13 @@ public:
+     }
+ 
+     if (is_malicious) {
+-      block chi_seed = fs_challenge(io, sid_);
+-      AuthValue::expand_chi(chi_seed, chi.data(), leave_n);
+-      consist_check_chi_alpha[tree_idx] = chi[rev];
+-      AuthValue::accumulate_VW(consist_check_VW[tree_idx], chi.data(),
+-                               leaves_i, leave_n);
++      auto chi_seed = mp_challenge<AuthValue>(io, sid_);
++      for (int b = 0; b < mp_check_count<AuthValue>; ++b) {
++        const int64_t idx = tree_idx * mp_check_count<AuthValue> + b;
++        mp_expand_chi<AuthValue>(chi_seed, chi.data(), leave_n, b);
++        consist_check_chi_alpha[idx] = chi[rev];
++        AuthValue::accumulate_VW(consist_check_VW[idx], chi.data(), leaves_i, leave_n);
++      }
+     }
+ 
+     return rev;
+@@ -588,7 +586,7 @@ public:
+   // Mirror of MultiPointGadgetSender's prepare_all / produce_tree.
+   // prepare_all() receives and stores every tree's correction. In malicious
+   // mode it also evaluates each tree and folds its chi contribution into
+-  // consist_check_chi_alpha / consist_check_VW, which fold_round_check
++  // consist_check_chi_alpha / consist_check_VW, which run_end_packed
+   // reads. In semi-honest mode that evaluation has no persistent
+   // effect, so it is deferred to produce_tree(), which evaluates from the
+   // stored correction with no I/O.
+@@ -620,7 +618,7 @@ public:
+     if (batch < 1) batch = 1;
+     leaves_scratch_.resize((int64_t)batch * leave_n);
+     K_recv_scratch_.resize((int64_t)batch * tree_depth);
+-    std::vector<block> chi_seeds(batch);
++    std::vector<MpChallenge<AuthValue>> chi_seeds(batch);
+     if (is_malicious) chi_scratch_.resize((int64_t)batch * leave_n);
+ 
+     for (int64_t b0 = 0; b0 < tree_n; b0 += batch) {
+@@ -629,7 +627,7 @@ public:
+       for (int s = 0; s < B; ++s) {
+         const int64_t i = b0 + s;
+         io->recv_block(c_out + i * tree_depth, tree_depth);
+-        if (is_malicious) chi_seeds[s] = fs_challenge(io, sid_);
++        if (is_malicious) chi_seeds[s] = mp_challenge<AuthValue>(io, sid_);
+       }
+       // (2) eval + α-fill (+ malicious chi_alpha / VW) — parallel.
+       mp_parallel_for(pool, B, [&](int s) {
+@@ -642,10 +640,13 @@ public:
+             eval_one_(base_i, c_i, lv, kr, tree_keys_.key(round, (uint64_t)i));
+         if (is_malicious) {
+           F *chi = chi_scratch_.data() + (int64_t)s * leave_n;
+-          AuthValue::expand_chi(chi_seeds[s], chi, leave_n);
+-          consist_check_chi_alpha[i] = chi[rev];
+-          AuthValue::accumulate_VW(consist_check_VW[i], chi,
+-                                   reinterpret_cast<AuthValue *>(lv), leave_n);
++          for (int b = 0; b < mp_check_count<AuthValue>; ++b) {
++            const int64_t idx = i * mp_check_count<AuthValue> + b;
++            mp_expand_chi<AuthValue>(chi_seeds[s], chi, leave_n, b);
++            consist_check_chi_alpha[idx] = chi[rev];
++            AuthValue::accumulate_VW(consist_check_VW[idx], chi,
++                                     reinterpret_cast<AuthValue *>(lv), leave_n);
++          }
+         }
+       });
+     }
+@@ -689,81 +690,36 @@ public:
+ 
+  public:
+ 
+-  // F2kPacked round-final check (receiver).
+-  void run_end_packed(block *pre_cot_data) {
++  // Two x' values and masked folds per tree; no sums across trees or checks.
++  void run_end_packed(const block *pre_cot_data) {
+     static_assert(AuthValue::kChiFoldFlavor == ChiFoldFlavor::F2kPacked,
+                   "run_end_packed: AuthValue is not F2kPacked");
+     if (!is_malicious) return;
+-    block r1, r2;
+-    vector_self_xor(&r1, consist_check_VW.data(), tree_n);
+-    vector_self_xor(&r2, consist_check_chi_alpha.data(), tree_n);
+-
+-    uint64_t pos[2];
+-    static_assert(sizeof(pos) == sizeof(block), "pos must alias a block exactly");
+-    std::memcpy(pos, &r2, sizeof(block));
+-    bool pre_cot_bool[kConsistCheckCotNum];
+-    for (int i = 0; i < 2; ++i) {
+-      for (int j = 0; j < 64; ++j) {
+-        pre_cot_bool[i * 64 + j] =
+-            ((pos[i] & 1) == 1) ^ getLSB(pre_cot_data[i * 64 + j]);
+-        pos[i] >>= 1;
+-      }
++    const int64_t count = tree_n * kFerretCheckRepetitions;
++    std::vector<block> values(count);
++    for (int64_t j = 0; j < count; ++j) {
++      uint64_t pos[2];
++      static_assert(sizeof(pos) == sizeof(block), "pos must alias a block exactly");
++      std::memcpy(pos, &consist_check_chi_alpha[j], sizeof(block));
++      const block *mask = pre_cot_data + j * kConsistCheckCotNum;
++      bool x_prime[kConsistCheckCotNum];
++      for (int i = 0; i < kConsistCheckCotNum; ++i)
++        x_prime[i] = ((pos[i / 64] >> (i % 64)) & 1) ^ getLSB(mask[i]);
++      io->send_bool(x_prime, kConsistCheckCotNum);
++      block packed;
++      pack.packing(&packed, mask);
++      values[j] = consist_check_VW[j] ^ packed;
+     }
+-    io->send_bool(pre_cot_bool, kConsistCheckCotNum);
+     io->flush();
+-
+-    block r3;
+-    pack.packing(&r3, pre_cot_data);
+-    r1 = r1 ^ r3;
+-    block dig[2];
+-    RO(kDomCheckPacked, sid_).absorb(r1).squeeze_digest(dig);
+-    block recv[2];
+-    io->recv_data(recv, 2 * sizeof(block));
+-    expecting(cmpBlock(dig, recv, 2),
++    block dig[2], received[2];
++    RO(kDomCheckPacked, sid_).absorb(current_round())
++        .absorb(values.data(), count * sizeof(block)).squeeze_digest(dig);
++    io->recv_block(received, 2);
++    expecting(cmpBlock(dig, received, 2),
+               "MultiPointGadget consistency check fails");
+-  }
+-
+-  // ---- Batched F2kPacked check (SilentFerret multi-round prepay) --------
+-  // Mirror of the sender's batched check (see that comment). The receiver folds
+-  // both VW and chi_alpha per round; the running chi_alpha sum is the paper's
+-  // phi = sum_l chi_{alpha_l}. One mask, one round-trip for the whole batch.
+-  void fold_round_check(block &acc_vw, block &acc_phi) {
+-    if (!is_malicious) return;
+-    block rv, rp;
+-    vector_self_xor(&rv, consist_check_VW.data(), tree_n);
+-    vector_self_xor(&rp, consist_check_chi_alpha.data(), tree_n);
+-    acc_vw  = acc_vw  ^ rv;
+-    acc_phi = acc_phi ^ rp;
+-  }
+-
+-  // `mask128` = the batch's 128 consist-check COTs (receiver's MAC side; LSBs are
+-  // the kappa-COT choice bits x*). `acc_vw` / `acc_phi` are the running batch
+-  // accumulators. One round-trip; aborts on mismatch. K=1 is byte-identical to
+-  // run_end_packed.
+-  void finalize_batched_packed_receiver(block acc_vw, block acc_phi,
+-                                        const block *mask128) {
+-    if (!is_malicious) return;
+-    uint64_t pos[2];
+-    static_assert(sizeof(pos) == sizeof(block), "pos must alias a block exactly");
+-    std::memcpy(pos, &acc_phi, sizeof(block));
+-    bool x_prime[kConsistCheckCotNum];
+-    for (int i = 0; i < 2; ++i) {
+-      for (int j = 0; j < 64; ++j) {
+-        x_prime[i * 64 + j] = ((pos[i] & 1) == 1) ^ getLSB(mask128[i * 64 + j]);
+-        pos[i] >>= 1;
+-      }
+-    }
+-    io->send_bool(x_prime, kConsistCheckCotNum);
++    const uint8_t accepted = 1;
++    io->send_data(&accepted, 1);
+     io->flush();
+-    block Z;
+-    pack.packing(&Z, mask128);
+-    block r1 = acc_vw ^ Z;
+-    block dig[2];
+-    RO(kDomCheckPacked, sid_).absorb(r1).squeeze_digest(dig);
+-    block recv[2];
+-    io->recv_data(recv, 2 * sizeof(block));
+-    expecting(cmpBlock(dig, recv, 2),
+-              "MultiPointGadget batched consistency check fails");
+   }
+ 
+   // FTyped round-final check (receiver). The carrier's val and mac are
+diff --git a/emp-ot/common/streaming_extension.h b/emp-ot/common/streaming_extension.h
+index 6861ded..e3e5942 100644
+--- a/emp-ot/common/streaming_extension.h
++++ b/emp-ot/common/streaming_extension.h
+@@ -76,7 +76,7 @@ public:
+     // per-instance leftover buffer first so a partial tail from a
+     // previous call is consumed before extending again. Non-virtual;
+     // works for any subclass via the begin/next/end virtuals.
+-    void run(Element *data, int64_t num) {
++    virtual void run(Element *data, int64_t num) {
+         expecting(!in_session_,
+                   "StreamingExtension::run: active streaming session");
+         expecting(num >= 0, "StreamingExtension::run: negative element count");
+@@ -202,6 +202,12 @@ protected:
+         expecting(n <= max_element_count_(),
+                   "StreamingExtension::begin: element byte count overflow");
+         begin();
++        install_count_plan_(n);
++    }
++
++    // A backend that prepays several rounds installs the same public bound
++    // after its preparation has finished.
++    void install_count_plan_(int64_t n) {
+         count_plan_active_ = true;
+         count_plan_remaining_ = n;
+     }
+diff --git a/emp-ot/ot.h b/emp-ot/ot.h
+index c615f9a..94215ff 100644
+--- a/emp-ot/ot.h
++++ b/emp-ot/ot.h
+@@ -3,6 +3,7 @@
+ #include <emp-tool/emp-tool.h>
+ #include "emp-ot/tuning.h"
+ #include <limits>
++#include <emp-tool/runtime/crypto/aes256_ctr.hpp>
+ 
+ namespace emp {
+ 
+@@ -23,10 +24,23 @@ inline void expect_ot_args(int64_t length, const void *buf0, const void *buf1,
+ // transcript digest, bound to the session id of the object running the check.
+ // Both parties call it at the same transcript point with the same sid, so they
+ // draw the same seed without an extra message.
+-inline block fs_challenge(IOChannel *io, block sid) {
+-	return RO("emp-ot:fs-challenge", sid)
+-		.absorb(io->get_digest())
+-		.squeeze_block();
++struct FsChallenge {
++	std::array<unsigned char, Hash::DIGEST_SIZE> bytes;
++
++	// Every seed bit is an AES-256 key bit. Domains select disjoint counters.
++	void expand(block *out, int64_t n, uint64_t domain) const {
++		AES256CTR(bytes.data()).fill(out, n, domain);
++	}
++};
++static_assert(sizeof(FsChallenge) == 32, "FS coins must contain 256 bits");
++
++inline FsChallenge fs_challenge(IOChannel *io, block sid) {
++	const auto transcript = io->get_digest_full();
++	FsChallenge seed;
++	RO("emp-ot:fs-challenge", sid)
++		.absorb(transcript.data(), transcript.size())
++		.squeeze_digest(seed.bytes.data());
++	return seed;
+ }
+ 
+ // Abstract 1-out-of-2 OT.
+diff --git a/emp-ot/ot_extension/ferret/ferret.cpp b/emp-ot/ot_extension/ferret/ferret.cpp
+index ac8d30e..0f5a3cd 100644
+--- a/emp-ot/ot_extension/ferret/ferret.cpp
++++ b/emp-ot/ot_extension/ferret/ferret.cpp
+@@ -50,10 +50,7 @@ static block derive_choice_key_(block seed, const PrimalLPNParameter &param) {
+ 		.squeeze_block();
+ }
+ 
+-// The SoftSpoken that bootstraps a set below the nesting threshold.
+-// kChunkBlocks is sized so ferret_b9's base COTs fit in a single chunk
+-// (ferret_b10, the other direct-bootstrap set, takes two): the default chunk
+-// would overshoot b9.M by most of a chunk and ship unused PPRF planes.
++// Direct bootstrap uses bounded SoftSpoken chunks for the base-COT request.
+ using FerretBootstrapSoftSpoken =
+ 	SoftSpoken<8, tuning::softspoken_ferret_bootstrap_chunk_blocks>;
+ 
+@@ -64,6 +61,8 @@ Ferret::Ferret(int party, IOChannel *io,
+ 	              base_ot ? std::move(base_ot)
+ 	                      : std::unique_ptr<OT>(new DefaultBaseOT(io))) {
+ 	validate_primal_lpn_parameter(param);
++	// Upgrade only Ferret's geometry. Shared presets retain the sVOLE layout.
++	param = PrimalLPNParameter(param.t, param.logk, param.tree_depth, malicious);
+ 	this->param = param;
+ 
+ 	lpn_ = std::make_unique<Lpn<AuthValueFerret, 10>>(param.k);
+@@ -130,12 +129,53 @@ void Ferret::set_choice_seed(const block *choice_seed, const block &lpn_seed) {
+ // Lifecycle
+ // =====================================================================
+ 
+-void Ferret::begin() {
++void Ferret::begin() { counted_rounds_ = false; begin_rounds_(1); }
++
++void Ferret::begin(int64_t n_ots) {
++	expect_ot_args(n_ots, this, this, "Ferret::begin: invalid count");
++	if (!malicious) { OTExtension::begin(n_ots); return; }
++	const int64_t capacity = (param.t - param.refill_trees) * chunk_size();
++	begin_rounds_(n_ots == 0 ? 1 : 1 + (n_ots - 1) / capacity);
++	install_count_plan_(n_ots);
++	counted_rounds_ = true;
++}
++
++void Ferret::run(block *out, int64_t n_ots) {
++	expect_ot_args(n_ots, out, out, "Ferret::run: invalid output");
++	if (!malicious) { StreamingExtension<block>::run(out, n_ots); return; }
++	// Keep even a previously buffered tail private until this entire request
++	// has succeeded. rcot() dispatches here through the virtual run method.
++	std::vector<block> checked(n_ots);
++	StreamingExtension<block>::run(checked.data(), n_ots);
++	std::copy(checked.begin(), checked.end(), out);
++}
++
++void Ferret::begin_rounds_(int64_t rounds) {
+ 	enter_session_();
+ 	bootstrap_();
+-	std::swap(carry_curr_, carry_next_);
++	const int64_t user_trees = param.t - param.refill_trees;
++	if (malicious) {
++		expecting(rounds > 0 && rounds <=
++		    std::numeric_limits<int64_t>::max() / sizeof(block) /
++		        chunk_size() / user_trees, "Ferret: prepaid size overflow");
++		checked_trees_ = rounds * user_trees;
++		checked_round_.resize(checked_trees_ * chunk_size());
++	}
++	for (int64_t r = 0; r < rounds; ++r) {
++		std::swap(carry_curr_, carry_next_);
++		tree_idx_ = 0;
++		if (mask_src_) draw_check_masks_(carry_curr_.data());
++		inner_run_begin_();
++		if (malicious) {
++			for (int64_t j = 0; j < user_trees; ++j)
++				process_one_tree_(reinterpret_cast<AuthValueFerret *>(
++				    checked_round_.data() + (r * user_trees + j) * chunk_size()));
++			run_refill_();
++			// Wait for the peer's comparison before advancing to the next base.
++			inner_run_end_();
++		}
++	}
+ 	tree_idx_ = 0;
+-	inner_run_begin_();
+ }
+ 
+ void Ferret::next(block *out) {
+@@ -144,15 +184,28 @@ void Ferret::next(block *out) {
+ 	// restart transparently before producing the user's tree. The helper keeps
+ 	// a counted begin() plan alive across this internal session boundary.
+ 	const int64_t user_budget_trees = param.t - param.refill_trees;
+-	if (tree_idx_ == user_budget_trees) {
++	if (tree_idx_ == (malicious ? checked_trees_ : user_budget_trees)) {
++		expecting(!malicious || !counted_rounds_,
++		          "Ferret: prepaid stream exhausted; end before beginning another");
+ 		restart_session_preserving_leftover_();
+ 	}
+-	process_one_tree_(reinterpret_cast<AuthValueFerret*>(out));
+-	mark_chunk_unchecked_();
++	if (malicious) {
++		std::copy_n(checked_round_.data() + tree_idx_ * chunk_size(),
++		            chunk_size(), out);
++		++tree_idx_;
++	} else {
++		process_one_tree_(reinterpret_cast<AuthValueFerret*>(out));
++		mark_chunk_unchecked_();
++	}
+ }
+ 
+ void Ferret::end() {
+ 	expect_in_session_();
++	if (malicious) {
++		mark_chunks_checked_();
++		exit_session_();
++		return;
++	}
+ 	if (can_close_checked_continuation_()) {
+ 		// check() already finished the preceding round, then begin() swapped
+ 		// its certified next-round base into carry_curr_. With no new tree
+@@ -166,7 +219,6 @@ void Ferret::end() {
+ 		return;
+ 	}
+ 	run_refill_();
+-	if (mask_src_) draw_check_masks_(carry_curr_.data());
+ 	inner_run_end_();
+ 	mark_chunks_checked_();
+ 	exit_session_();
+@@ -179,21 +231,14 @@ void Ferret::end() {
+ // Idempotent. Writes the first round's M base COTs into next_ (the
+ // first begin() then swaps next_ → curr_).
+ //
+-// Tiered source: when param.M is large (b11 / b12 / b13), nest a
+-// ferret_b9 instance under SoftSpoken<8> so the expensive SoftSpoken
+-// extend only runs against b9's small M (~0.1M base COTs) instead of
+-// the full param.M, cutting bootstrap bytes severalfold. One round of
+-// b9 produces (t - refill_trees)·2^9 ≈ 1.1M RCOTs, which exceeds every
+-// other param's M, so a single b9 invocation suffices. b9's inner
+-// bootstrap sees its own small M, below the threshold, and drops
+-// straight to SoftSpoken — at most one level of nesting.
++// Large base requests use a nested ferret_b9 over SoftSpoken<8>. The nested
++// source completes each malicious round's check before supplying its outputs,
++// and rolls over as many times as the request needs. Its own smaller base
++// request goes directly to SoftSpoken, so nesting is at most one level deep.
+ //
+-// With seeded choices (set_choice_seed) the base [128, M) carries the seeded
+-// choice bits: a set that bootstraps directly takes it from SoftSpoken's cot,
+-// with the seeded bits as the receiver's choices (one correction bit per COT,
+-// on SoftSpoken's own flow from the receiver), and a set that nests from a
+-// ferret_b9 seeded alike. Slots [0, 128) stay zero: every check draws its own
+-// masks (draw_check_masks_) from that SoftSpoken, which malicious mode keeps.
++// With seeded choices, only the LPN and correction COTs use shared choice
++// bits. The per-tree mask region is filled independently by SoftSpoken at
++// each round's start, before corrections and transcript coins are produced.
+ //
+ // FS transcript enabled before either path; in malicious mode it binds the
+ // per-tree chi seeds pulled by MPCOT. The public LPN matrix seed is derived
+@@ -208,17 +253,19 @@ void Ferret::bootstrap_() {
+ 	block *dst = carry_next_.data();
+ 	int64_t n = param.M;
+ 	if (seeded_) {
+-		std::fill(dst, dst + kConsistCheckCotNum, zero_block);
+-		dst += kConsistCheckCotNum;
+-		n -= kConsistCheckCotNum;
++		std::fill(dst, dst + check_cot_count_(), zero_block);
++		dst += check_cot_count_();
++		n -= check_cot_count_();
+ 	}
+ 
+ 	// The nested source gets its own derived session id (it re-forwards a
+ 	// further-derived sid to the moved-in base OT). Role-symmetric: both
+ 	// parties tick the counter identically.
+-	if (param.M > tuning::ferret_bootstrap_nest_factor * tuning::ferret_b9.M) {
++	const PrimalLPNParameter nested_param(tuning::ferret_b9.t,
++	    tuning::ferret_b9.logk, tuning::ferret_b9.tree_depth, malicious);
++	if (param.M > tuning::ferret_bootstrap_nest_factor * nested_param.M) {
+ 		Ferret b9(party, io, /*malicious=*/malicious,
+-		          std::move(base_ot), tuning::ferret_b9);
++		          std::move(base_ot), nested_param);
+ 		b9.set_sid(sid.derive());
+ 		if (is_ot_sender()) b9.set_delta(delta_bool);
+ 		if (seeded_)
+@@ -251,13 +298,10 @@ void Ferret::bootstrap_() {
+ 	setup_done = true;
+ }
+ 
+-// 128 fresh COTs for the check about to run, as one counted SoftSpoken
+-// session: one 128-OT unit, and in malicious mode SoftSpoken's sacrificial
+-// unit and its own check. All of it flows from the receiver to the sender,
+-// ahead of the check's reply from the receiver, so it adds no round trip.
+-void Ferret::draw_check_masks_(block *mask128) {
+-	mask_src_->begin(kConsistCheckCotNum);
+-	mask_src_->next_n(mask128, kConsistCheckCotNum);
++// Fill all per-tree check slots with independent COTs in one checked session.
++void Ferret::draw_check_masks_(block *masks) {
++	mask_src_->begin(check_cot_count_());
++	mask_src_->next_n(masks, check_cot_count_());
+ 	mask_src_->end();
+ }
+ 
+@@ -275,12 +319,9 @@ void Ferret::inner_run_begin_() {
+ 	}
+ }
+ 
+-// Per-tree body. cggm-correction COTs live in curr_ starting at
+-// offset 128+k; LPN secret lives at curr_+128 (k blocks). The out
+-// pointer is layout-equivalent to a block*; reinterpret at the gadget
+-// and Lpn boundaries.
++// Base layout: t*256 dedicated mask COTs, k LPN COTs, t*depth correction COTs.
+ void Ferret::process_one_tree_(AuthValueFerret *out) {
+-	const int64_t cggm_off = kConsistCheckCotNum + param.k;
++	const int64_t cggm_off = check_cot_count_() + param.k;
+ 	const block* base_i =
+ 	    carry_curr_.data() + cggm_off
+ 	    + tree_idx_ * param.tree_depth;
+@@ -292,7 +333,7 @@ void Ferret::process_one_tree_(AuthValueFerret *out) {
+ 	lpn_->compute_slice(
+ 	    out,
+ 	    reinterpret_cast<AuthValueFerret*>(
+-	        carry_curr_.data() + kConsistCheckCotNum),
++	        carry_curr_.data() + check_cot_count_()),
+ 	    chunk_size());
+ 	tree_idx_++;
+ }
+diff --git a/emp-ot/ot_extension/ferret/ferret.h b/emp-ot/ot_extension/ferret/ferret.h
+index fa68ed3..22d40c1 100644
+--- a/emp-ot/ot_extension/ferret/ferret.h
++++ b/emp-ot/ot_extension/ferret/ferret.h
+@@ -49,13 +49,11 @@ struct AuthValueFerret {
+   // block-typed cGGM buffer to the AuthValueFerret-typed user-out.)
+ 
+   // -------- Chi-fold helpers --------
+-  // PRG-expand the chi seed into chi[leave_n] (AuthValueF2k and
+-  // AuthValueFp mirror it). The round-final hash bytes on the wire
+-  // depend on the resulting VW, so this expansion is fixed by the wire
+-  // format.
+-  static inline void expand_chi(block chi_seed, F* chi, int64_t sz) {
+-    PRG chi_prg(&chi_seed);
+-    chi_prg.random_block(chi, sz);
++  // Two independent vectors occupy distinct AES-256 counter domains.
++  static inline void expand_chi(const FsChallenge &seed, F *chi, int64_t sz,
++                                uint64_t repetition = 0) {
++    expecting(repetition < kFerretCheckRepetitions, "invalid check repetition");
++    seed.expand(chi, sz, UINT64_C(0x4645525245540000) + repetition);
+   }
+ 
+   // Galois inner product with deferred reduce: VW[idx] = Σ chi · mac.
+@@ -136,17 +134,21 @@ public:
+ 	// the receiver's choices (one correction bit per base COT), at the bottom of
+ 	// the bootstrap only (the nested ferret_b9 for the sets that nest). Every later base comes from the
+ 	// refill trees, whose choice bits follow. In malicious mode each consistency
+-	// check is masked by 128 COTs that the same SoftSpoken extends just before
+-	// that check, never by base COTs, which the instances share; the SoftSpoken
+-	// therefore lives as long as this object. Every message the receiver sends
++	// check is masked by 256 COTs per tree that SoftSpoken extends into the
++	// round base before its corrections, independently of shared choice bits.
++	// The SoftSpoken therefore lives as long as this object. Every message the receiver sends
+ 	// is thus padded by randomness of its own instance.
+ 	void set_choice_seed(const block *choice_seed, const block &lpn_seed);
+ 
++	// Counted begin(n) verifies all planned rounds before the first next().
++	// One-shot run/rcot also withhold the entire request until all checks pass.
+ 	// StreamingExtension contract. Each next() produces exactly
+ 	// `chunk_size()` = 2^tree_depth RCOT outputs (one cGGM tree's
+ 	// leaves). next() includes the auto-rollover check (transparent
+ 	// end→begin when this round's user-visible budget is full).
+ 	using OTExtension::begin;
++	void begin(int64_t n_ots) override;
++	void run(block *out, int64_t n_ots) override;
+ 	int64_t chunk_size() const override;         // = 2^tree_depth
+ 	void begin() override;
+ 	void next(block *out) override;
+@@ -167,19 +169,28 @@ protected:
+ 	// bodies diverge. `protected` (not private) so SilentFerret can
+ 	// reuse the bootstrap / buffers / gadget / LPN machinery. It
+ 	// overrides the lifecycle and process_one_tree_, and uses its own
+-	// base roll and batched check instead of run_refill_ / inner_run_end_.
++	// base roll with the same per-round check.
+ 	void bootstrap_();
+ 	void inner_run_begin_();
+ 	virtual void process_one_tree_(AuthValueFerret *out);
+ 	void inner_run_end_();
+ 	void run_refill_();
+ 
+-	// Seeded choices (set_choice_seed). Malicious mode only: fill `mask128`
+-	// with 128 COTs freshly extended by the bootstrap's SoftSpoken, for the
+-	// consistency check about to run.
+-	void draw_check_masks_(block *mask128);
++	// Seeded choices (set_choice_seed). Malicious mode only: fill `masks`
++	// with t*256 COTs freshly extended by the bootstrap's SoftSpoken before
++	// this round's corrections.
++	void draw_check_masks_(block *masks);
++	int64_t check_cot_count_() const {
++		return param.per_tree_checks ? param.t * kFerretCheckCotNum
++		                             : kConsistCheckCotNum;
++	}
+ 
+ 	int64_t tree_idx_ = 0;
++	// Malicious Ferret releases only completely checked prepaid rounds.
++	std::vector<block> checked_round_;
++	int64_t checked_trees_ = 0;
++	bool counted_rounds_ = false;
++	void begin_rounds_(int64_t rounds);
+ 
+ 	// Per-Ferret-lifetime public LPN-matrix seed state: both roles derive the
+ 	// seed at the first begin(), from the shared transcript sid or, with seeded
+diff --git a/emp-ot/ot_extension/ferret/silent_ferret.cpp b/emp-ot/ot_extension/ferret/silent_ferret.cpp
+index 6fc13cc..00222db 100644
+--- a/emp-ot/ot_extension/ferret/silent_ferret.cpp
++++ b/emp-ot/ot_extension/ferret/silent_ferret.cpp
+@@ -65,9 +65,9 @@ int64_t SilentFerret::prepared_capacity() const {
+ }
+ 
+ // No-arg begin: a single prepaid round (K = 1). Rollover past it is live.
+-void SilentFerret::begin() { begin_batch_(cots_per_round()); }
++void SilentFerret::begin() { begin_batch_(cots_per_round()); counted_batch_ = false; }
+ 
+-void SilentFerret::begin(int64_t n_ots) { begin_batch_(n_ots); }
++void SilentFerret::begin(int64_t n_ots) { begin_batch_(n_ots); counted_batch_ = true; }
+ 
+ // Prepay K = ceil(n_ots / cots_per_round()) rounds: emit every round's
+ // correction traffic and run every malicious check here, storing only the
+@@ -113,8 +113,7 @@ void SilentFerret::begin_batch_(int64_t n_ots) {
+ 	batch_n_ots_    = (n_ots == 0) ? cpr : n_ots;
+ 	abs_round_base_ = abs_round_;
+ 
+-	// Pristine round-0 base for the consume restart (saved before any check
+-	// mutates carry_curr_'s consistency-check region).
++	// Pristine round-0 base for the consume restart.
+ 	base0_.resize(carry_curr_.size());
+ 	std::copy(carry_curr_.begin(), carry_curr_.end(), base0_.begin());
+ 
+@@ -133,16 +132,11 @@ void SilentFerret::begin_batch_(int64_t n_ots) {
+ 	std::vector<block> seed_scratch;
+ 	if (is_ot_sender()) seed_scratch.resize(param.t);
+ 
+-	// Batch-wide chi-check accumulators (one F(2^128) scalar each). Every round's
+-	// VW (and, receiver, chi_alpha = phi) is folded in as the round is produced,
+-	// so the whole K-round check needs O(1) state, not the per-leaf vectors.
+-	acc_vw_  = zero_block;
+-	acc_phi_ = zero_block;
+-
+ 	const block *base = nullptr;  // cGGM-correction region of carry_curr_
+ 	for (int64_t r = 0; r < K; ++r) {
+ 		const uint64_t abs = abs_round_base_ + (uint64_t)r;
+ 		// Round-begin: reset the gadget's VW and (once) seed the LPN PRG.
++		if (mask_src_) draw_check_masks_(carry_curr_.data());
+ 		inner_run_begin_();
+ 		// The gadget keys its trees by its own round count; produce_trees_
+ 		// rebuilds them by `abs`, so the two must name the same round.
+@@ -151,7 +145,7 @@ void SilentFerret::begin_batch_(int64_t n_ots) {
+ 		          "SilentFerret: round index out of step with the gadget");
+ 		if (!lpn_key_set_) { lpn_key_ = lpn_->prg_key(); lpn_key_set_ = true; }
+ 
+-		base = carry_curr_.data() + (kConsistCheckCotNum + param.k);
++		base = carry_curr_.data() + (check_cot_count_() + param.k);
+ 		if (is_ot_sender()) {
+ 			PRG sp(&cggm_seed_key_);
+ 			sp.seek(abs * (uint64_t)param.t);
+@@ -164,25 +158,11 @@ void SilentFerret::begin_batch_(int64_t n_ots) {
+ 			gadget_recv_->prepare_all(pool_.get(), batch_, base, c_out);
+ 		}
+ 
+-		// Fold this round's chi-check into the batch accumulators — no I/O. The
+-		// single batched check (Ferret App. C, m = K*t) runs once after the loop.
+-		if (is_ot_sender()) gadget_send_->fold_round_check(acc_vw_);
+-		else                gadget_recv_->fold_round_check(acc_vw_, acc_phi_);
+-		roll_base_(abs);    // carry_curr_ <- base_{r+1} (wire-free)
++		// Verify before even computing the refill used as the next base.
++		inner_run_end_();
++		roll_base_(abs);
+ 	}
+ 
+-	// One malicious check over the whole prepay, masked by round-0's 128 consist-
+-	// check COTs (from the pristine base0_, finalized once), or with seeded
+-	// choices by 128 COTs drawn fresh for it into the same slots. The FS
+-	// transcript stayed append-only in (round,tree) order across the loop, so
+-	// each round's chi was sampled after its commitment. No-op when semi-honest.
+-	if (mask_src_) draw_check_masks_(base0_.data());
+-	if (is_ot_sender())
+-		gadget_send_->finalize_batched_packed_sender(acc_vw_, base0_.data());
+-	else
+-		gadget_recv_->finalize_batched_packed_receiver(
+-		    acc_vw_, acc_phi_, base0_.data());
+-
+ 	// All traffic shipped. Preserve base_K in base0_ while restoring base_0
+ 	// for consumption. The consume rolls mutate only the carry buffers, so
+ 	// end() can recover the already-computed base_K with the inverse swap.
+@@ -277,9 +257,11 @@ void SilentFerret::advance_round_() {
+ 		consume_round_++;
+ 		local_tree_ = 0;
+ 	} else {
+-		// Prepaid budget exhausted: ship the next batch (live comm).
++		// A declared stream cannot acquire another peer-controlled abort point.
++		expecting(!malicious || !counted_batch_,
++		          "SilentFerret: prepaid stream exhausted; end before beginning another");
+ 		end();
+-		begin(batch_n_ots_);
++		begin_batch_(batch_n_ots_);
+ 	}
+ }
+ 
+@@ -351,7 +333,7 @@ void SilentFerret::produce_range_leaves(block *out, int64_t tree_begin,
+ 
+ const block *SilentFerret::lpn_secret() const {
+ 	expect_in_session_();
+-	return carry_curr_.data() + kConsistCheckCotNum;
++	return carry_curr_.data() + check_cot_count_();
+ }
+ 
+ uint64_t SilentFerret::current_round() const {
+@@ -371,9 +353,9 @@ void SilentFerret::produce_trees_(block *out, uint64_t abs_round,
+                                   const block *base_for_round,
+                                   bool fold) const {
+ 	const int64_t chunk    = chunk_size();
+-	const int64_t cggm_off = kConsistCheckCotNum + param.k;
++	const int64_t cggm_off = check_cot_count_() + param.k;
+ 	const AuthValueFerret *pre = reinterpret_cast<const AuthValueFerret *>(
+-	    base_for_round + kConsistCheckCotNum);
++	    base_for_round + check_cot_count_());
+ 
+ 	// One global tree counter G = abs_round*t + local addresses both streams;
+ 	// the range is contiguous in G, so one forked PRG advances naturally
+@@ -412,9 +394,9 @@ block SilentFerret::produce_trees_scratch_xor_(
+     block *tree_scratch, uint64_t abs_round, int64_t local_begin, int64_t n,
+     const block *base_for_round) const {
+ 	const int64_t chunk    = chunk_size();
+-	const int64_t cggm_off = kConsistCheckCotNum + param.k;
++	const int64_t cggm_off = check_cot_count_() + param.k;
+ 	const AuthValueFerret *pre = reinterpret_cast<const AuthValueFerret *>(
+-	    base_for_round + kConsistCheckCotNum);
++	    base_for_round + check_cot_count_());
+ 	const uint64_t G0 =
+ 	    abs_round * (uint64_t)param.t + (uint64_t)local_begin;
+ 	PRG lpn_prg(&lpn_key_);
+@@ -451,9 +433,9 @@ block SilentFerret::produce_trees_fused_xor_(
+     block *tree_scratch, uint64_t abs_round, int64_t local_begin, int64_t n,
+     const block *base_for_round) const {
+ 	const int64_t chunk    = chunk_size();
+-	const int64_t cggm_off = kConsistCheckCotNum + param.k;
++	const int64_t cggm_off = check_cot_count_() + param.k;
+ 	const AuthValueFerret *pre = reinterpret_cast<const AuthValueFerret *>(
+-	    base_for_round + kConsistCheckCotNum);
++	    base_for_round + check_cot_count_());
+ 	const uint64_t G0 =
+ 	    abs_round * (uint64_t)param.t + (uint64_t)local_begin;
+ 	PRG lpn_prg(&lpn_key_);
+diff --git a/emp-ot/ot_extension/ferret/silent_ferret.h b/emp-ot/ot_extension/ferret/silent_ferret.h
+index b4482ba..ccd4e07 100644
+--- a/emp-ot/ot_extension/ferret/silent_ferret.h
++++ b/emp-ot/ot_extension/ferret/silent_ferret.h
+@@ -26,10 +26,9 @@ namespace emp {
+  *   and check during begin(). The consumer then draws up to prepared_
+  *   capacity() COTs across all K rounds without touching the wire.
+  *
+- *   In semi-honest mode the K-round wire transcript is bit-identical to K
+- *   serial rollovers. In malicious mode the K rounds share one batched check
+- *   (one mask, one round trip) where K rollovers run K, so the sender learns
+- *   one pass/fail bit per batch instead of one per round.
++ *   Every malicious round is checked separately before its refill is used
++ *   as the next round's base. Both parties complete the check before moving
++ *   on. User outputs are exposed only after all prepaid rounds pass.
+  *
+  * Memory-light: nothing the wire already carried is re-stored. The next
+  * round's base is re-derived from the previous one on the fly (a rolling
+@@ -45,7 +44,7 @@ namespace emp {
+  * exhausted — behaviorally identical to plain Ferret's per-round streaming.
+  *
+  * Subclasses Ferret and reuses its bootstrap / LPN / gadget; overrides the
+- * lifecycle to add the prepay loop, the batched check and the rolling
++ * lifecycle to add the prepay loop, the per-round checks and the rolling
+  * wire-free consume.
+  */
+ class SilentFerret : public Ferret {
+@@ -67,7 +66,7 @@ public:
+ 	void begin() override;
+ 
+ 	// Prepaid begin: prepare enough rounds that up to `n_ots` COTs can be
+-	// drawn with NO wire I/O. All correction traffic and the one batched
++	// drawn with NO wire I/O. All correction traffic and every per-round
+ 	// malicious check happen here. K = ceil(n_ots / cots_per_round()). After this,
+ 	// produce up to prepared_capacity() COTs via next() / next_n() / run()
+ 	// (sequential, auto-rolls rounds wire-free), next_chunks_parallel()
+@@ -145,8 +144,8 @@ public:
+ 	// The current round's absolute index over the instance's lifetime.
+ 	uint64_t current_round() const;
+ 	// Move to the next round, as next() does when a round runs out: the base rolls
+-	// forward wire-free inside the prepaid batch, and past it the next batch of the
+-	// same size is prepaid (live communication).
++	// forward wire-free inside the prepaid batch. Counted malicious streams
++	// must end before another batch can begin.
+ 	void next_round();
+ 
+ protected:
+@@ -172,6 +171,7 @@ private:
+ 
+ 	// ---- Prepaid-batch state ------------------------------------------
+ 	int64_t  n_rounds_ = 1;            // K: rounds prepaid by the last begin()
++	bool     counted_batch_ = false;  // counted malicious streams never extend live
+ 	int64_t  batch_n_ots_ = 0;         // re-prepaid on live rollover past K
+ 	uint64_t abs_round_ = 0;           // running absolute round index
+ 	uint64_t abs_round_base_ = 0;      // abs index of this batch's round 0
+@@ -184,17 +184,9 @@ private:
+ 
+ 	// Batch-boundary scratch: holds pristine base_0 during prepay/check, then
+ 	// retains the already-computed base_K while the consumer rolls from base_0.
+-	// Its [0,128) base_0 region is the single mask for the batched check.
+ 	// It trades places with carry_curr_, so it shares the carry buffers' type.
+ 	LpnTableBlockVec base0_;
+ 
+-	// Batched malicious-check accumulators (Ferret App. C over m = K*t trees):
+-	// the running XOR of every round's VW (both roles) and chi_alpha = phi
+-	// (receiver). One F(2^128) scalar each — the whole K-round check is folded
+-	// incrementally, so no per-tree/per-leaf state is retained. Set in begin().
+-	block acc_vw_  = zero_block;
+-	block acc_phi_ = zero_block;
+-
+ 	// begin()/end() core (the K-round prepay and the batch teardown).
+ 	void begin_batch_(int64_t n_ots);
+ 
+diff --git a/emp-ot/ot_extension/plane_check.h b/emp-ot/ot_extension/plane_check.h
+index a960a44..8cf6dae 100644
+--- a/emp-ot/ot_extension/plane_check.h
++++ b/emp-ot/ot_extension/plane_check.h
+@@ -52,9 +52,7 @@ public:
+     void fold(IOChannel* io, block sid, const block* planes, int64_t bs) {
+         if (chi_.size() < static_cast<size_t>(bs))
+             chi_.resize(static_cast<size_t>(bs));
+-        block seed = fs_challenge(io, sid);
+-        PRG chi_prg(&seed);
+-        chi_prg.random_block(chi_.data(), bs);
++        fs_challenge(io, sid).expand(chi_.data(), bs, UINT64_C(0x504c414e45000000));
+         block lo_hi[2];
+         for (int p = 0; p < kPlanes; ++p) {
+             vector_inn_prdt_sum_no_red(lo_hi, chi_.data(), planes + p * bs, bs);
+diff --git a/emp-ot/tuning.h b/emp-ot/tuning.h
+index aa5ae92..4fc40b7 100644
+--- a/emp-ot/tuning.h
++++ b/emp-ot/tuning.h
+@@ -36,25 +36,32 @@
+ 
+ namespace emp {
+ 
+-// Number of base COTs consumed by Ferret's malicious chi-fold
+-// consistency check. Fixed at 128 because the chi-fold packs into
+-// one F_{2^128} block. Structural, not tunable, but lives here
+-// because PrimalLPNParameter's constexpr ctor folds it into M.
++// COTs per independent F_{2^128} consistency-check mask. Each masked
++// value packs 128 COTs; malicious Ferret uses two masks per tree.
++// These are structural constants, not performance tuning parameters.
++// PrimalLPNParameter includes the dedicated region in its base size.
+ inline constexpr int kConsistCheckCotNum = 128;
++inline constexpr int kFerretCheckRepetitions = 2;
++inline constexpr int kFerretCheckCotNum =
++    kFerretCheckRepetitions * kConsistCheckCotNum;
+ 
+ // Ferret LPN-parameter bundle. Pre-computed `k`, `M`, and
+ // `refill_trees` are derived from (t, logk, tree_depth) so the
+ // hot-path code doesn't recompute them.
+ class PrimalLPNParameter { public:
+     int64_t t = 0, logk = 0, tree_depth = 0;
++    // Ferret enables dedicated masks per tree; sVOLE keeps its own layout.
++    bool per_tree_checks = false;
+     int64_t k = 0;            // = 1 << logk (power of 2 by construction;
+                               // Lpn samples `(*r) & (k-1)` with no fold).
+-    int64_t M = 0;            // base COTs per round = k + t*tree_depth + 128
++    int64_t M = 0;            // base COTs per round (layout selected below)
+     int64_t refill_trees = 0; // = ceil(M / 2^tree_depth); the round's last
+                               // refill_trees trees write next round's bases.
+     constexpr PrimalLPNParameter() = default;
+-    constexpr PrimalLPNParameter(int64_t t_, int64_t logk_, int64_t tree_depth_)
+-        : t(t_), logk(logk_), tree_depth(tree_depth_) {
++    constexpr PrimalLPNParameter(int64_t t_, int64_t logk_, int64_t tree_depth_,
++                                 bool per_tree_checks_ = false)
++        : t(t_), logk(logk_), tree_depth(tree_depth_),
++          per_tree_checks(per_tree_checks_) {
+         // Guard every derived-value operation before evaluating it. Calls to
+         // expecting(false, ...) are skipped for valid constant evaluation, so
+         // the shipped presets remain constexpr while malformed runtime input
+@@ -71,10 +78,13 @@ class PrimalLPNParameter { public:
+ 
+         constexpr int64_t max_i64 = std::numeric_limits<int64_t>::max();
+         k = int64_t{1} << logk;
+-        const int64_t m_fixed = k + kConsistCheckCotNum;
+-        if (t > (max_i64 - m_fixed) / tree_depth)
++        const int64_t per_tree = tree_depth +
++            (per_tree_checks ? kFerretCheckCotNum : 0);
++        const int64_t m_fixed = k +
++            (per_tree_checks ? 0 : kConsistCheckCotNum);
++        if (t > (max_i64 - m_fixed) / per_tree)
+             expecting(false, "PrimalLPNParameter: M overflows int64_t");
+-        M = m_fixed + t * tree_depth;
++        M = m_fixed + t * per_tree;
+ 
+         const int64_t chunk = int64_t{1} << tree_depth;
+         if (M > max_i64 - (chunk - 1))
+@@ -107,11 +117,14 @@ inline void validate_primal_lpn_parameter(const PrimalLPNParameter &p) {
+     expecting(p.tree_depth >= 2 && p.tree_depth <= 30,
+               "PrimalLPNParameter: tree_depth must be in [2, 30]");
+     const int64_t chunk = int64_t{1} << p.tree_depth;
+-    const int64_t m_fixed = p.k + kConsistCheckCotNum;
+-    expecting(p.t <= (max_i64 - m_fixed) / p.tree_depth,
++    const int64_t per_tree = p.tree_depth +
++        (p.per_tree_checks ? kFerretCheckCotNum : 0);
++    const int64_t m_fixed = p.k +
++        (p.per_tree_checks ? 0 : kConsistCheckCotNum);
++    expecting(p.t <= (max_i64 - m_fixed) / per_tree,
+               "PrimalLPNParameter: M overflows int64_t");
+     const int64_t expected_M =
+-        m_fixed + p.t * p.tree_depth;
++        m_fixed + p.t * per_tree;
+     expecting(p.M == expected_M,
+               "PrimalLPNParameter: inconsistent M");
+     expecting(p.M <= max_i64 - (chunk - 1),
+@@ -247,10 +260,7 @@ constexpr int softspoken_chunk_blocks() {
+ // Compile-time cap for the chunk-blocks template parameter. Sizes
+ // scratch buffers that get reused across chunks.
+ inline constexpr int softspoken_chunk_blocks_max = 1024;
+-// When SoftSpoken is nested inside Ferret's bootstrap it serves the
+-// smallest set's base-COT request (ferret_b9.M). The default chunk would
+-// overshoot that request by most of a chunk and ship unused PPRF planes,
+-// so the bootstrap uses its own chunk size, defined below after the
++// Ferret's direct bootstrap uses the bounded chunk size defined after the
+ // parameter sets (softspoken_ferret_bootstrap_chunk_blocks).
+ 
+ // ===== Ferret =====
+@@ -287,11 +297,8 @@ inline constexpr PrimalLPNParameter ferret_b11 = PrimalLPNParameter(3800, 18, 11
+ inline constexpr PrimalLPNParameter ferret_b10 = PrimalLPNParameter(2800, 17, 10); //  2 MiB   2,867,200
+ inline constexpr PrimalLPNParameter ferret_b9  = PrimalLPNParameter(2400, 16,  9); //  1 MiB   1,228,800
+ 
+-// AGREEMENT (not tunable): SoftSpoken chunk for Ferret's direct
+-// bootstrap, in 128-OT blocks — the smallest set's base-COT request
+-// rounded up to whole blocks, so ferret_b9 bootstraps in one chunk with
+-// under one block to spare (ferret_b10, the other set below the nesting
+-// threshold, takes two).
++// AGREEMENT (not tunable): bounded SoftSpoken chunks for Ferret bootstrap.
++// The larger per-tree mask base may require several chunks.
+ inline constexpr int softspoken_ferret_bootstrap_chunk_blocks =
+     static_cast<int>((ferret_b9.M + 127) / 128);
+ static_assert(softspoken_ferret_bootstrap_chunk_blocks <= softspoken_chunk_blocks_max);

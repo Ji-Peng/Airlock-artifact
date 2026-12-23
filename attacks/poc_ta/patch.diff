@@ -1,0 +1,54 @@
+diff --git a/src/scheme_a_768.cpp b/src/scheme_a_768.cpp
+index ec89a84..adc8cea 100644
+--- a/src/scheme_a_768.cpp
++++ b/src/scheme_a_768.cpp
+@@ -4,6 +4,8 @@
+ #include <array>
+ #include <cassert>
+ #include <chrono>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <iomanip>
+ #include <limits>
+@@ -2022,6 +2024,30 @@ std::vector<BitVec> mpc_shake256_many(
+     return mpc_sponge_many(engine, specs);
+ }
+ 
++// Deviation hook for a robustness experiment outside the semi-honest model.
++// With TMLKEM_W_SHIFT="party:coefficient:offset" in the environment, that one
++// party adds the offset (mod q) to its own share of one coefficient of
++// w = v - s^T u before message decoding. Without the variable, or for any
++// other party and coefficient, the protocol is unchanged.
++SharedPoly deviate_w_share(SharedPoly w) {
++    const char* spec = std::getenv("TMLKEM_W_SHIFT");
++    if (spec == nullptr || *spec == '\0') {
++        return w;
++    }
++    int party = 0;
++    int coefficient = 0;
++    int offset = 0;
++    if (std::sscanf(spec, "%d:%d:%d", &party, &coefficient, &offset) != 3 ||
++        coefficient < 0 || coefficient >= static_cast<int>(N) ||
++        party < 1 ||
++        party > static_cast<int>(w[0].shares.size())) {
++        throw std::invalid_argument("invalid TMLKEM_W_SHIFT");
++    }
++    std::int32_t& share = w[coefficient].shares[party - 1];
++    share = mod_q(static_cast<std::int64_t>(share) + offset);
++    return w;
++}
++
+ }  // namespace
+ 
+ ThresholdKeygenResult threshold_keygen(
+@@ -2095,7 +2121,8 @@ BitVec threshold_decaps(ThresholdKey& key, const Bytes& ciphertext) {
+     int stage_start = engine.round_cursor_;
+     SharedPoly su = shared_vec_dot_public(key.s_hat, u_hat);
+     su = shared_intt(su);
+-    const SharedPoly w = shared_public_minus(v, su);
++    const SharedPoly w =
++        deviate_w_share(shared_public_minus(v, su));
+     const std::vector<std::int32_t> message_targets(N, 1);
+     const BitVec message_bits =
+         compress_eq_many(engine, {{&w, 1, message_targets}}).front();

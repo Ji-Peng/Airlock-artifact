@@ -1,0 +1,2 @@
+attack,target_commit,param,parties,threshold,deviating_party,seed,queries,deviating_queries,avg_per_coeff,key_recovered,wall_time_s,decaps_time_s
+w_shift,ff7a68d38fce25e74038a10640bdf6ea639f0f5e,768,2,2,1,1000,5959,5956,7.76,True,754.1,752.3
